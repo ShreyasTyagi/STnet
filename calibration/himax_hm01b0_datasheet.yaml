@@ -1,0 +1,25 @@
+width: 160
+height: 160
+camera_matrix:
+- - 91.66666412353516
+  - 0.0
+  - 79.5
+- - 0.0
+  - 91.66666412353516
+  - 79.5
+- - 0.0
+  - 0.0
+  - 1.0
+dist_coeffs:
+- -0.08799999952316284
+- 0.0
+- 0.0
+- 0.0
+- 0.0
+reprojection_error_px: 0.0
+fov_x_deg: 87.0
+fov_y_deg: 87.0
+board_cols: 0
+board_rows: 0
+square_mm: 0.0
+num_images: 0

@@ -1,0 +1,44 @@
+# Python & virtual environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Excluded local reference directory
+kalman 2/
+
+# Large datasets & recorded sessions (recreatable via scripts/download_pulp_frontnet_data.py and capture_session.py)
+data/
+
+# Experiment outputs & sweeps
+results/
+
+# Large downloadable server models (recreatable via scripts/download_models.py)
+models/_archives/
+models/metrabs_*/
+models/nlf_*/
+models/yolov8*
+models/*.onnx
+models/*.zip
+models/*.torchscript
+
+# Firmware build artifacts (rebuilt via scripts/build_flash_*.sh)
+firmware/*/BUILD/
+firmware/*/bin/
+firmware/*/cf2.bin
+firmware/*/cf2.dfu
+firmware/*/cf2.elf
+firmware/*/cf2.hex
+firmware/*/cf2.map
+firmware/*/current_platform.mk
+firmware/*/version.c
+
+# OS & editor files
+.DS_Store
+*.swp
+.vscode/

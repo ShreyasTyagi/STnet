@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "offload"
+version = "0.1.0"
+description = "STnet & Two-Model Frame Check pipeline for Crazyflie AI-deck offload evaluation"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "pandas>=2.1",
+    "scipy>=1.11",
+    "matplotlib>=3.8",
+    "pillow>=10.0",
+    "pyyaml>=6.0",
+    "opencv-python>=4.8",
+    "torch>=2.2",
+    "torchvision>=0.17",
+    "tqdm>=4.66",
+    "openpyxl>=3.1",
+]
+
+[project.optional-dependencies]
+server = [
+    "ultralytics>=8.1",
+    "openvino>=2024.0",
+    "tensorflow-cpu>=2.15",
+]
+hardware = [
+    "cflib>=0.1.25",
+]
+dev = [
+    "pytest>=8.0",
+]
+all = [
+    "offload[server,hardware,dev]",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

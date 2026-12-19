@@ -1,0 +1,3 @@
+[submodule "vendor/nanocockpit"]
+	path = vendor/nanocockpit
+	url = https://github.com/idsia-robotics/nanocockpit.git
