@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 from pathlib import Path
 
 import cv2
@@ -14,35 +15,13 @@ import torch
 
 from offload.geometry import crop_top_96
 from offload.models.dory_export import (
-    _conv_bn_relu_batch,
-    _load_hex_layers,
-    _maxpool2x2_batch,
-    parse_network_c_metadata,
+    compute_stnet_c_vis_feats,
+    eval_stnet_c_policy,
+    load_stnet_c_weights,
+    run_dory_xy_batch,
 )
 from offload.models.stnet import STNet, STnet
 from offload.rl.env import SimpleKF2D, load_wifi_delays
-
-
-def run_dory_xy(dory_dir: Path, frames_u8: np.ndarray, batch_size: int = 128) -> tuple[np.ndarray, np.ndarray]:
-    """Run exact INT8 DORY emulator over (N, 96, 160) uint8 frames."""
-    eps, eff_mode = parse_network_c_metadata(dory_dir / "src/network.c")
-    conv_layers, w8, b8 = _load_hex_layers(dory_dir)
-    n = len(frames_u8)
-    px = np.empty(n, dtype=np.float64)
-    py = np.empty(n, dtype=np.float64)
-    for start in range(0, n, batch_size):
-        end = min(n, start + batch_size)
-        x = frames_u8[start:end].reshape(end - start, 96, 160, 1)
-        x = _conv_bn_relu_batch(x, conv_layers[0])
-        x = _maxpool2x2_batch(x)
-        for layer in conv_layers[1:]:
-            x = _conv_bn_relu_batch(x, layer)
-        in_flat = x.reshape(end - start, 1920).astype(np.int32)
-        out_i32 = (in_flat @ w8.T + b8[None, :]).astype(np.int32)
-        raw = (out_i32.astype(np.float64) * eps[None, :]).astype(np.float64)
-        px[start:end] = raw[:, 0]
-        py[start:end] = -raw[:, 1] * raw[:, 0] if eff_mode == "unorm" else raw[:, 1]
-    return px, py
 
 
 def eval_onboard_kf(
@@ -177,52 +156,40 @@ def main() -> None:
         im = cv2.imread(str(sdir / "frames_raw" / f"{seq:05d}.png"), cv2.IMREAD_GRAYSCALE)
         frames_u8[i] = crop_top_96(im) if im.shape[0] > 96 else im
 
-    # 1. Stock PULP-Frontnet
+    # 1. Stock PULP-Frontnet (on-drone logged)
     stock_x = m["gap8_raw_x"].to_numpy(dtype=np.float64)
     stock_y = m["gap8_raw_y"].to_numpy(dtype=np.float64)
     r_stock = eval_onboard_kf(ts_s, stock_x, stock_y, ref_x, ref_y)
 
-    # 2. New Unified STnet (gap_fusion)
-    new_stnet = STnet.load("models/STnet.pt")
-    new_gx = np.empty(n, dtype=np.float64)
-    new_gy = np.empty(n, dtype=np.float64)
-    vis_list = []
-    with torch.no_grad():
-        for start in range(0, n, 256):
-            end = min(n, start + 256)
-            xin = torch.from_numpy(frames_u8[start:end]).unsqueeze(1).float()
-            feat = new_stnet.frontnet._forward_trunk(xin)
-            raw = new_stnet.frontnet.fc(feat.flatten(1))
-            px, py = new_stnet._decode_xy(raw)
-            new_gx[start:end] = px.numpy()
-            new_gy[start:end] = py.numpy()
-            if new_stnet.vis_proj is not None:
-                vin = new_stnet.vis_pool(feat).flatten(1) if new_stnet.vis_pool is not None else feat.flatten(1)
-                vis_list.append(new_stnet.vis_proj(vin).numpy())
-    vis_all = np.concatenate(vis_list, axis=0) if vis_list else None
+    # 2. Deployed STnet Quantized (stnet_gap8 INT8 DORY + stnet_weights.h)
+    stnet_dory_dir = Path("firmware/gap8_streamer/networks/stnet_gap8")
+    q_gx, q_gy, q_l7_sum = run_dory_xy_batch(stnet_dory_dir, frames_u8, return_l7_sum=True)
+    c_weights = load_stnet_c_weights(stnet_dory_dir / "inc/stnet_weights.h")
+    q_vis_all = compute_stnet_c_vis_feats(c_weights, q_l7_sum)
 
-    def new_act(t, kf, pending, last_off, last_rtt):
+    r_q_no_off = eval_onboard_kf(ts_s, q_gx, q_gy, ref_x, ref_y)
+
+    def q_act(t, kf, pending, last_off, last_rtt):
         s9 = np.array([
-            new_gx[t], new_gy[t],
-            new_gx[t] - new_gx[t - 1], new_gy[t] - new_gy[t - 1],
-            float(kf.x[0] - new_gx[t]), float(kf.x[1] - new_gy[t]),
+            q_gx[t], q_gy[t],
+            q_gx[t] - q_gx[t - 1], q_gy[t] - q_gy[t - 1],
+            float(kf.x[0] - q_gx[t]), float(kf.x[1] - q_gy[t]),
             min(float(ts_s[t] - last_off), 2.0),
             1.0 if pending is not None else 0.0,
             min(float(last_rtt), 0.5),
         ], dtype=np.float32)
-        fused = np.concatenate([s9, vis_all[t]], axis=0) if vis_all is not None else s9
-        with torch.no_grad():
-            return int(torch.argmax(new_stnet.policy_head(torch.from_numpy(fused).unsqueeze(0)), dim=-1).item())
+        return eval_stnet_c_policy(c_weights, s9, q_vis_all[t] if q_vis_all is not None else None)
 
-    r_new = eval_offload_kf(ts_s, new_gx, new_gy, srv_x, srv_y, srv_det, ref_x, ref_y, delays_s, new_act)
+    r_q_sel = eval_offload_kf(ts_s, q_gx, q_gy, srv_x, srv_y, srv_det, ref_x, ref_y, delays_s, q_act)
 
     # 3. Server Model (YOLOv8s-pose + MeTRAbs on Intel NPU)
-    r_server = eval_offload_kf(ts_s, new_gx, new_gy, srv_x, srv_y, srv_det, ref_x, ref_y, delays_s, lambda *_: 1)
+    r_server = eval_offload_kf(ts_s, q_gx, q_gy, srv_x, srv_y, srv_det, ref_x, ref_y, delays_s, lambda *_: 1)
 
     rows = [
         ("Server Model (NPU Always Offload)", r_server, "YOLOv8s-pose + MeTRAbs on Intel NPU"),
-        ("PULP-Frontnet (Onboard only)", r_stock, "Onboard GAP8 only (0 offloads)"),
-        ("STnet (gap_fusion)", r_new, "Single NN + kalman2 rewind + dynamic delay"),
+        ("STnet Quantized (Selective Offload)", r_q_sel, "stnet_gap8 INT8 DORY + stnet_weights.h policy + kalman2"),
+        ("STnet Quantized (No Offload)", r_q_no_off, "stnet_gap8 INT8 DORY onboard only (0 offloads)"),
+        ("Stock PULP-Frontnet (Onboard only)", r_stock, "Onboard GAP8 logged (0 offloads)"),
     ]
 
     # Write clean Excel workbook
@@ -272,6 +239,28 @@ def main() -> None:
     for col in ws.columns:
         max_len = max(len(str(cell.value or "")) for cell in col)
         ws.column_dimensions[col[0].column_letter].width = max_len + 4
+
+    timing_csv = Path("results/timing_firmware_20261221_163308/timing_summary_clean.csv")
+    if timing_csv.exists():
+        ws_t = wb.create_sheet(title="Timing Summary")
+        sec_headers = {"Time per step (mean, ms)", "Results per second (Hz)", "Run Verification & Link Health"}
+        with timing_csv.open(newline="", encoding="utf-8") as fh:
+            for row_idx, row in enumerate(csv.reader(fh), start=1):
+                parsed = []
+                for val in row:
+                    try:
+                        parsed.append(int(val) if val.isdigit() else float(val))
+                    except ValueError:
+                        parsed.append(val)
+                ws_t.append(parsed)
+                if row and row[0] in sec_headers:
+                    for col_idx in range(1, 4):
+                        c = ws_t.cell(row=row_idx, column=col_idx)
+                        c.fill = hdr_fill
+                        c.font = hdr_font
+        for col in ws_t.columns:
+            max_len = max(len(str(cell.value or "")) for cell in col)
+            ws_t.column_dimensions[col[0].column_letter].width = max_len + 4
 
     wb.save(out_path)
     print(f"\nSaved Excel comparison -> {out_path}")

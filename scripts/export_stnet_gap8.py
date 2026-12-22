@@ -84,6 +84,7 @@ def _generate_weights_header(model: STnet, act7_scale: float) -> str:
 
     lines += [
         "",
+        "extern uint16_t stnet_l7_sum[128];",
         "extern float stnet_vis_feat[STNET_VIS_DIM > 0 ? STNET_VIS_DIM : 1];",
         "void stnet_capture_layer7(const uint8_t *l2_hwc);",
         "",
@@ -104,7 +105,7 @@ RUNTIME_HEADER = r"""/* Unified STnet GAP8 runtime: vis_proj + policy_head + kal
 #define STNET_KF_R_GAP8   (0.012f)
 #define STNET_KF_R_SRV    (0.0025f)
 #define STNET_KF_Q_VV     (16.0f)
-#define STNET_KF_RING_LEN (32)
+#define STNET_KF_RING_LEN (16)
 
 typedef struct {
     float x, v, p_xx, p_xv, p_vv;
@@ -128,43 +129,42 @@ typedef struct {
     float prev_x, prev_y;
     bool busy;
     uint32_t pending_frame_id;
-    float pending_start_s;
-    float last_offload_s;
+    uint32_t pending_start_us;
+    uint32_t last_offload_us;
     float last_rtt_s;
 } stnet_state_t;
 
 static stnet_state_t g_stnet;
+uint16_t stnet_l7_sum[128];
 float stnet_vis_feat[STNET_VIS_DIM > 0 ? STNET_VIS_DIM : 1];
 
+/* Runs on Cluster Core 0: integer-only, zero stack, zero float! */
 void stnet_capture_layer7(const uint8_t *l2_hwc) {
 #if defined(STNET_ARCH_GAP_FUSION)
-    float pooled[128];
     for (int c = 0; c < 128; ++c) {
-        int32_t sum = 0;
+        uint16_t s = 0;
         for (int p = 0; p < 15; ++p) {
-            sum += (int32_t)l2_hwc[p * 128 + c];
+            s += (uint16_t)l2_hwc[p * 128 + c];
         }
-        pooled[c] = (float)sum * (STNET_ACT7_SCALE / 15.0f);
+        stnet_l7_sum[c] = s;
     }
+#else
+    (void)l2_hwc;
+#endif
+}
+
+/* Runs on FC inside stnet_step: computes vis_proj(AvgPool(layer7)) */
+static inline void stnet_compute_vis_feat(void) {
+#if defined(STNET_ARCH_GAP_FUSION)
+    const float scale = STNET_ACT7_SCALE / 15.0f;
     for (int o = 0; o < 16; ++o) {
         float acc = stnet_vp_b[o];
         const float *w = &stnet_vp_w[o * 128];
         for (int c = 0; c < 128; ++c) {
-            acc += w[c] * pooled[c];
+            acc += w[c] * ((float)stnet_l7_sum[c] * scale);
         }
         stnet_vis_feat[o] = acc > 0.0f ? acc : 0.0f;
     }
-#elif defined(STNET_ARCH_BOTTLENECK)
-    for (int o = 0; o < 32; ++o) {
-        float acc = stnet_vp_b[o];
-        const float *w = &stnet_vp_w[o * 1920];
-        for (int i = 0; i < 1920; ++i) {
-            acc += w[i] * ((float)l2_hwc[i] * STNET_ACT7_SCALE);
-        }
-        stnet_vis_feat[o] = acc > 0.0f ? acc : 0.0f;
-    }
-#else
-    (void)l2_hwc;
 #endif
 }
 
@@ -177,15 +177,30 @@ static inline void stnet_kf1d_predict(stnet_kf1d_t *k, float dt) {
 }
 
 static inline void stnet_kf1d_update(stnet_kf1d_t *k, float meas, float r_xx) {
-    float y = meas - k->x;
-    float s = r_xx + k->p_xx;
-    float kx = k->p_xx / s;
-    float kv = k->p_xv / s;
+    /* Guard non-finite meas without <math.h> (pulp_nn_utils.h redefines log2). */
+    if (!(meas == meas) || meas > 1e6f || meas < -1e6f) {
+        return;
+    }
+    const float p_xx = k->p_xx;
+    const float p_xv = k->p_xv;
+    const float y = meas - k->x;
+    float s = r_xx + p_xx;
+    if (s < 1e-6f) {
+        s = 1e-6f;
+    }
+    const float kx = p_xx / s;
+    const float kv = p_xv / s;
     k->x += y * kx;
     k->v += y * kv;
-    k->p_xx -= k->p_xx * kx;
-    k->p_xv -= k->p_xx * kv;
-    k->p_vv -= k->p_xv * kv;
+    k->p_xx = p_xx - p_xx * kx;
+    k->p_xv = p_xv - p_xx * kv;
+    k->p_vv = k->p_vv - p_xv * kv;
+    if (k->p_xx < 1e-6f) {
+        k->p_xx = 1e-6f;
+    }
+    if (k->p_vv < 1e-6f) {
+        k->p_vv = 1e-6f;
+    }
 }
 
 static inline void stnet_init(void) {
@@ -194,10 +209,11 @@ static inline void stnet_init(void) {
 }
 
 static inline int stnet_eval_policy(const float *state9) {
-    float in_vec[STNET_POL_IN_DIM];
-    float h1[STNET_POL_H1_DIM];
-    float h2[STNET_POL_H2_DIM];
-    float q[STNET_POL_OUT_DIM];
+    static float in_vec[STNET_POL_IN_DIM];
+    static float h1[STNET_POL_H1_DIM];
+    static float h2[STNET_POL_H2_DIM];
+    static float q[STNET_POL_OUT_DIM];
+    stnet_compute_vis_feat();
 
     for (int i = 0; i < STNET_STATE_DIM; ++i) in_vec[i] = state9[i];
     for (int i = 0; i < STNET_VIS_DIM; ++i) in_vec[STNET_STATE_DIM + i] = stnet_vis_feat[i];
@@ -223,29 +239,46 @@ static inline int stnet_eval_policy(const float *state9) {
     return (q[1] > q[0]) ? 1 : 0;
 }
 
-static inline void stnet_on_server_pose(uint32_t src_frame_id, float srv_x, float srv_y, float now_s) {
+static inline void stnet_on_server_miss(uint32_t src_frame_id, uint32_t now_us) {
     if (!g_stnet.initialized) return;
-    if (g_stnet.busy) {
-        g_stnet.last_rtt_s = now_s - g_stnet.pending_start_s;
-        if (g_stnet.last_rtt_s < 0.0f) g_stnet.last_rtt_s = 0.0f;
-        if (g_stnet.last_rtt_s > 0.5f) g_stnet.last_rtt_s = 0.5f;
+    if (g_stnet.busy && (src_frame_id & 0xFFU) == (g_stnet.pending_frame_id & 0xFFU)) {
+        float rtt_s = (float)(uint32_t)(now_us - g_stnet.pending_start_us) * 1e-6f;
+        if (rtt_s < 0.0f) rtt_s = 0.0f;
+        if (rtt_s > 0.5f) rtt_s = 0.5f;
+        g_stnet.last_rtt_s = rtt_s;
         g_stnet.busy = false;
     }
-    g_stnet.last_offload_s = now_s;
+}
+
+static inline void stnet_on_server_pose(uint32_t src_frame_id, float srv_x, float srv_y, uint32_t now_us) {
+    if (!g_stnet.initialized) return;
+    const uint32_t fid = src_frame_id & 0xFFU;
+    if (g_stnet.busy && fid == (g_stnet.pending_frame_id & 0xFFU)) {
+        float rtt_s = (float)(uint32_t)(now_us - g_stnet.pending_start_us) * 1e-6f;
+        if (rtt_s < 0.0f) rtt_s = 0.0f;
+        if (rtt_s > 0.5f) rtt_s = 0.5f;
+        g_stnet.last_rtt_s = rtt_s;
+        g_stnet.busy = false;
+    }
+    if (!(srv_x == srv_x) || !(srv_y == srv_y) ||
+        srv_x > 1e4f || srv_x < -1e4f || srv_y > 1e4f || srv_y < -1e4f) {
+        return;
+    }
 
     int found_offset = -1;
     for (int k = 0; k < g_stnet.ring_count; ++k) {
         int idx = (g_stnet.ring_head - 1 - k + STNET_KF_RING_LEN) % STNET_KF_RING_LEN;
-        if (g_stnet.ring[idx].frame_id == src_frame_id) {
+        if (g_stnet.ring[idx].frame_id == fid) {
             found_offset = k;
             break;
         }
     }
+    /* Discard stale delayed replies (> 16 frames old) without corrupting KF state. */
     if (found_offset < 0) {
-        stnet_kf1d_update(&g_stnet.x, srv_x, STNET_KF_R_SRV);
-        stnet_kf1d_update(&g_stnet.y, srv_y, STNET_KF_R_SRV);
         return;
     }
+
+    g_stnet.last_offload_us = now_us;
 
     int start_idx = (g_stnet.ring_head - 1 - found_offset + STNET_KF_RING_LEN) % STNET_KF_RING_LEN;
     g_stnet.x = g_stnet.ring[start_idx].x_pre;
@@ -263,38 +296,57 @@ static inline void stnet_on_server_pose(uint32_t src_frame_id, float srv_x, floa
 }
 
 static inline void stnet_step(
-    float raw_x,
-    float raw_unorm_y,
+    float decoded_x,
+    float decoded_y,
     float dt_s,
-    float now_s,
+    uint32_t now_us,
+    uint8_t cam_frame_id,
+    bool offload_ready,
     float *out_x,
     float *out_y,
-    int *out_action,
-    uint32_t *out_frame_id
+    int *out_action
 ) {
-    float x = raw_x;
-    float y = -raw_unorm_y * x;
+    /* network_dequantize_output() already decoded unorm y = -u_norm * x. */
+    float x = decoded_x;
+    float y = decoded_y;
+    if (!(x == x) || x > 1e4f || x < -1e4f) {
+        x = g_stnet.initialized ? g_stnet.x.x : 1.5f;
+    }
+    if (!(y == y) || y > 1e4f || y < -1e4f) {
+        y = g_stnet.initialized ? g_stnet.y.x : 0.0f;
+    }
+    float dt = dt_s < 1e-3f ? 1e-3f : (dt_s > 0.50f ? 0.50f : dt_s);
+    const uint32_t fid = (uint32_t)cam_frame_id;
 
     if (!g_stnet.initialized) {
         g_stnet.initialized = true;
         g_stnet.x = (stnet_kf1d_t){.x = x, .v = 0.0f, .p_xx = 100.0f, .p_xv = 0.0f, .p_vv = 10.0f};
         g_stnet.y = (stnet_kf1d_t){.x = y, .v = 0.0f, .p_xx = 100.0f, .p_xv = 0.0f, .p_vv = 10.0f};
+        g_stnet.ring[0] = (stnet_kf_hist_t){
+            .frame_id = fid,
+            .dt = dt,
+            .gx = x,
+            .gy = y,
+            .x_pre = g_stnet.x,
+            .y_pre = g_stnet.y
+        };
+        g_stnet.ring_head = 1;
+        g_stnet.ring_count = 1;
         g_stnet.prev_x = x;
         g_stnet.prev_y = y;
-        g_stnet.last_offload_s = now_s;
+        g_stnet.last_offload_us = now_us;
         *out_x = x;
         *out_y = y;
         *out_action = 0;
-        *out_frame_id = ++g_stnet.frame_id;
         return;
     }
 
-    if (g_stnet.busy && (now_s - g_stnet.pending_start_s) > 0.50f) {
+    if (g_stnet.busy && (uint32_t)(now_us - g_stnet.pending_start_us) > 500000U) {
         g_stnet.busy = false;
         g_stnet.last_rtt_s = 0.50f;
     }
 
-    float age_s = now_s - g_stnet.last_offload_s;
+    float age_s = (float)(uint32_t)(now_us - g_stnet.last_offload_us) * 1e-6f;
     if (age_s < 0.0f) age_s = 0.0f;
     if (age_s > 2.0f) age_s = 2.0f;
 
@@ -308,8 +360,6 @@ static inline void stnet_step(
     };
 
     int action = stnet_eval_policy(state9);
-    float dt = dt_s > 1e-3f ? dt_s : 1e-3f;
-    uint32_t fid = ++g_stnet.frame_id;
 
     stnet_kf1d_predict(&g_stnet.x, dt);
     stnet_kf1d_predict(&g_stnet.y, dt);
@@ -327,10 +377,11 @@ static inline void stnet_step(
     stnet_kf1d_update(&g_stnet.x, x, STNET_KF_R_GAP8);
     stnet_kf1d_update(&g_stnet.y, y, STNET_KF_R_GAP8);
 
-    if (action == 1 && !g_stnet.busy) {
+    int did_offload = (action == 1 && !g_stnet.busy && offload_ready) ? 1 : 0;
+    if (did_offload) {
         g_stnet.busy = true;
         g_stnet.pending_frame_id = fid;
-        g_stnet.pending_start_s = now_s;
+        g_stnet.pending_start_us = now_us;
     }
 
     g_stnet.prev_x = x;
@@ -338,8 +389,7 @@ static inline void stnet_step(
 
     *out_x = g_stnet.x.x;
     *out_y = g_stnet.y.x;
-    *out_action = action;
-    *out_frame_id = fid;
+    *out_action = did_offload;
 }
 
 #endif /* __STNET_RUNTIME_H__ */
@@ -362,6 +412,14 @@ def _patch_network_c(network_c_path: Path) -> None:
         raise RuntimeError(f"Could not find hook point in {network_c_path}")
     text = text.replace(target, replacement, 1)
     network_c_path.write_text(text, encoding="utf-8")
+
+
+def _patch_network_h(network_h_path: Path) -> None:
+    text = network_h_path.read_text(encoding="utf-8")
+    target = "#define NETWORK_L2_BUFFER_SIZE (352000) // [bytes]"
+    replacement = "#define NETWORK_L2_BUFFER_SIZE (220000) // [bytes]"
+    if target in text:
+        network_h_path.write_text(text.replace(target, replacement, 1), encoding="utf-8")
 
 
 def main() -> None:
@@ -388,6 +446,7 @@ def main() -> None:
         _generate_weights_header(model, act7_scale), encoding="utf-8"
     )
     (out_dir / "inc" / "stnet_runtime.h").write_text(RUNTIME_HEADER, encoding="utf-8")
+    _patch_network_h(out_dir / "inc" / "network.h")
     _patch_network_c(out_dir / "src" / "network.c")
 
     print(f"[stnet_gap8] Exported {model.arch} ({summary['total_weight_bytes']}B DORY + C99 policy/KF2) -> {out_dir}")

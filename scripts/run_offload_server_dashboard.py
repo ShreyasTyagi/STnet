@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Live laptop NPU offload server + visual dashboard for STnet on GAP8 AI-deck.
+"""Live laptop NPU offload server + OpenCV dashboard for STnet on GAP8 AI-deck.
 
-Connects to the AI-deck CPX streamer (aideck.local:5000), receives only the
-160x160 frames offloaded by STnet (action == 1), runs YOLOv8s-pose + MeTRAbs
-on the Intel NPU (stateless, no server KF), sends raw (srv_x, srv_y, srv_z, srv_phi)
-back to GAP8's kalman 2 filter, and displays a live dashboard on the laptop screen.
+Unidirectional CPX TCP receive (udp_send=False — never sends CPX replies to NINA).
+Optionally returns 12-byte (frame_id, detected, srv_x, srv_y) over Crazyradio PA
+AppChannel when --radio-uri is specified.
 """
 
 from __future__ import annotations
@@ -14,6 +13,7 @@ from collections import deque
 import csv
 import json
 from pathlib import Path
+import struct
 import time
 from typing import Optional
 
@@ -25,12 +25,21 @@ from offload.geometry import default_himax_intrinsics
 from offload.models.metrabs_ov_runner import MetrabsOvRunner
 
 
+SRV_APPCHANNEL_FMT = "<HBBff"  # 12 bytes matching STM32 srv_app_pkt_t
+
+
+def _pack_srv_appchannel_pkt(frame_id: int, detected: bool, srv_x: float, srv_y: float) -> bytes:
+    det = 1 if detected else 0
+    x = float(srv_x) if det else 0.0
+    y = float(srv_y) if det else 0.0
+    return struct.pack(SRV_APPCHANNEL_FMT, int(frame_id) & 0xFF, det, 0, x, y)
+
+
 def _project_pt(K: np.ndarray, xyz_cf: tuple[float, float, float]) -> Optional[tuple[int, int]]:
     """Project Crazyflie body-frame (x=fwd, y=left, z=up) meter point to 160x160 px."""
     x_fwd, y_left, z_up = xyz_cf
     if x_fwd <= 0.15:
         return None
-    # Camera frame: X_cam = -y_left, Y_cam = -z_up, Z_cam = x_fwd
     u = float(K[0, 0]) * (-y_left / x_fwd) + float(K[0, 2])
     v = float(K[1, 1]) * (-z_up / x_fwd) + float(K[1, 2])
     if 0.0 <= u < 160.0 and 0.0 <= v < 160.0:
@@ -56,18 +65,15 @@ def _draw_dashboard(
     vis = cv2.resize(img_bgr, (160 * scale, 160 * scale), interpolation=cv2.INTER_NEAREST)
 
     if srv_pred.detected and srv_pred.raw_head_mm is not None:
-        # Project head point in CF frame
         pt = _project_pt(K, (srv_pred.x, srv_pred.y, srv_pred.z))
         if pt is not None:
             cv2.circle(vis, (pt[0] * scale, pt[1] * scale), 8, (0, 255, 100), 2)
             cv2.circle(vis, (pt[0] * scale, pt[1] * scale), 2, (0, 255, 100), -1)
 
-    # Top status bar on frame
     cv2.rectangle(vis, (0, 0), (480, 34), (20, 24, 32), -1)
     status_txt = f"OFFLOADED #{frame_count} (id={frame_id}) | NPU {infer_ms:.1f}ms | {offload_hz:.1f} Hz"
     cv2.putText(vis, status_txt, (10, 23), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (240, 245, 255), 1, cv2.LINE_AA)
 
-    # Right panel: telemetry + top-down 2D (x, y) map
     panel = np.full((480, 420, 3), (18, 22, 28), dtype=np.uint8)
     cv2.putText(panel, "STnet Offload Server (Intel NPU)", (16, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (255, 255, 255), 2, cv2.LINE_AA)
 
@@ -91,7 +97,6 @@ def _draw_dashboard(
         srv_txt = "NPU Server (x,y): (  -- ,   -- ) m"
     cv2.putText(panel, srv_txt, (16, 110), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (80, 240, 130), 1, cv2.LINE_AA)
 
-    # Top-down radar box: x in [0, 4.5m] (up), y in [-2.0, +2.0m] (left/right)
     rx0, ry0, rw, rh = 20, 132, 380, 320
     cv2.rectangle(panel, (rx0, ry0), (rx0 + rw, ry0 + rh), (32, 38, 48), -1)
     cv2.rectangle(panel, (rx0, ry0), (rx0 + rw, ry0 + rh), (70, 80, 95), 1)
@@ -103,14 +108,12 @@ def _draw_dashboard(
             return px, py
         return None
 
-    # Grid rings (1m, 2m, 3m, 4m)
     drone_px = (rx0 + rw // 2, ry0 + rh - 18)
     for r_m in (1.0, 2.0, 3.0, 4.0):
         ry_line = int(round(ry0 + rh - 18 - (r_m / 4.5) * (rh - 36)))
         cv2.line(panel, (rx0, ry_line), (rx0 + rw, ry_line), (45, 52, 65), 1)
         cv2.putText(panel, f"{r_m:.0f}m", (rx0 + 6, ry_line - 3), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (120, 130, 145), 1)
 
-    # Draw drone marker
     cv2.circle(panel, drone_px, 6, (255, 255, 255), -1)
     cv2.putText(panel, "Drone", (drone_px[0] + 8, drone_px[1] + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (200, 200, 210), 1)
 
@@ -131,9 +134,10 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--host", default="aideck.local", help="AI-deck hostname or IP (default: aideck.local)")
     ap.add_argument("--port", type=int, default=5000, help="CPX TCP port (default: 5000)")
+    ap.add_argument("--radio-uri", default=None, help="Optional Crazyradio URI to return !SRV poses over AppChannel")
     ap.add_argument("--ov-device", default="NPU", choices=["NPU", "GPU", "CPU"], help="OpenVINO device (default: NPU)")
     ap.add_argument("--model-path", default="models/metrabs_mob3l_y4t_ov")
-    ap.add_argument("--no-udp-send", action="store_false", dest="udp_send", help="Use TCP instead of UDP for replies")
+    ap.add_argument("--no-udp-send", action="store_false", dest="udp_send", help="Deprecated no-op (CPX replies disabled)")
     ap.add_argument("--no-gui", action="store_true", help="Disable OpenCV window (headless terminal mode)")
     ap.add_argument(
         "--log-dir",
@@ -142,6 +146,18 @@ def main() -> None:
     )
     ap.add_argument("--no-log", action="store_true", help="Disable saving session logs/report")
     args = ap.parse_args()
+
+    scf_ctx = None
+    scf = None
+    if args.radio_uri:
+        import cflib.crtp
+        from cflib.crazyflie import Crazyflie
+        from cflib.crazyflie.syncCrazyflie import SyncCrazyflie
+
+        cflib.crtp.init_drivers(enable_debug_driver=False)
+        scf_ctx = SyncCrazyflie(args.radio_uri, cf=Crazyflie(rw_cache="/tmp/cfcache"))
+        scf = scf_ctx.__enter__()
+        print(f"[radio] Connected to {args.radio_uri} (AppChannel !SRV return enabled)", flush=True)
 
     K = default_himax_intrinsics(160, 160)
     dist = np.array([-0.088, 0.0, 0.0, 0.0], dtype=np.float32)
@@ -153,7 +169,7 @@ def main() -> None:
         distortion_coeffs=dist,
         warmup=True,
     )
-    print(f"[server] Connecting to {args.host}:{args.port} (udp_send={args.udp_send})...", flush=True)
+    print(f"[server] Connecting to {args.host}:{args.port} (unidirectional CPX, udp_send=False)...", flush=True)
 
     out_dir: Optional[Path] = None
     log_writer = None
@@ -167,7 +183,7 @@ def main() -> None:
         log_writer = csv.writer(log_file)
         log_writer.writerow(["count", "frame_id", "host_ts", "gap8_x", "gap8_y", "srv_detected", "srv_x", "srv_y", "srv_z", "srv_phi", "infer_ms"])
 
-    client = StreamerClient(print, args.host, args.port, udp_send=args.udp_send)
+    client = StreamerClient(print, args.host, args.port, udp_send=False)
     prev_xy: Optional[tuple[float, float]] = None
     onboard_trail: deque[tuple[float, float]] = deque(maxlen=40)
     srv_trail: deque[tuple[float, float]] = deque(maxlen=40)
@@ -191,25 +207,31 @@ def main() -> None:
                 gray = np.clip(gray, 0, 255).astype(np.uint8)
 
             t0 = time.perf_counter()
-            pred = runner.predict(gray, K, prev_xy=prev_xy, dist=dist)
+            try:
+                pred = runner.predict(gray, K, prev_xy=prev_xy, dist=dist)
+            except RuntimeError as exc:
+                if "ZE_RESULT_NOT_READY" in str(exc):
+                    break
+                raise
             infer_ms = (time.perf_counter() - t0) * 1000.0
 
-            # Ensure stm32_timestamp != 0 so GAP8 accepts reply even in bench mode
-            if getattr(metadata.state, "timestamp", 0) == 0:
-                metadata.state.timestamp = 1
-
+            fid = int(metadata.frame_id) & 0xFF
             if pred.detected:
                 prev_xy = (pred.x, pred.y)
                 srv_trail.append((pred.x, pred.y))
-                client.send_reply(metadata, [pred.x, pred.y, pred.z, pred.phi])
-            else:
-                client.send_reply(metadata, None)
+
+            if scf is not None:
+                try:
+                    scf.cf.appchannel.send_packet(
+                        _pack_srv_appchannel_pkt(fid, bool(pred.detected), pred.x, pred.y)
+                    )
+                except Exception as exc:
+                    print(f"[radio] appchannel send failed: {exc}", flush=True)
 
             gx = float(metadata.inference.x)
             gy = float(metadata.inference.y)
             onboard_trail.append((gx, gy))
             count += 1
-            fid = int(metadata.frame_id) & 0xFF
             if prev_fid is None:
                 total_cam_frames = 1
             else:
@@ -225,7 +247,7 @@ def main() -> None:
                 cv2.imwrite(str(frames_dir / f"{count:05d}.png"), gray)
                 log_writer.writerow([
                     count,
-                    int(metadata.frame_id),
+                    fid,
                     f"{now:.6f}",
                     f"{gx:.4f}",
                     f"{gy:.4f}",
@@ -242,7 +264,7 @@ def main() -> None:
                     gray,
                     K,
                     count,
-                    int(metadata.frame_id),
+                    fid,
                     infer_ms,
                     offload_hz,
                     (gx, gy),
@@ -264,6 +286,8 @@ def main() -> None:
         pass
     finally:
         client.shutdown()
+        if scf_ctx is not None:
+            scf_ctx.__exit__(None, None, None)
         if log_file is not None:
             log_file.close()
         if not args.no_gui:

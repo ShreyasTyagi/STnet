@@ -228,6 +228,112 @@ def run_dory_hex_emulator(
     }
 
 
+def run_dory_xy_batch(
+    dory_dir: str | Path,
+    frames_u8: np.ndarray,
+    batch_size: int = 256,
+    return_l7_sum: bool = False,
+) -> tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Run bit-exact INT8 DORY emulator over (N, 96, 160) uint8 frames.
+
+    When return_l7_sum is True, also returns (N, 128) spatial-summed Layer 7
+    uint8 activations matching `stnet_capture_layer7` in `stnet_runtime.h`.
+    """
+    ddir = Path(dory_dir)
+    eps, eff_mode = parse_network_c_metadata(ddir / "src/network.c")
+    conv_layers, w8, b8 = _load_hex_layers(ddir)
+    n = len(frames_u8)
+    px = np.empty(n, dtype=np.float64)
+    py = np.empty(n, dtype=np.float64)
+    l7_sum = np.empty((n, 128), dtype=np.float32) if return_l7_sum else None
+    for start in range(0, n, batch_size):
+        end = min(n, start + batch_size)
+        x = frames_u8[start:end].reshape(end - start, 96, 160, 1)
+        x = _conv_bn_relu_batch(x, conv_layers[0])
+        x = _maxpool2x2_batch(x)
+        for layer in conv_layers[1:]:
+            x = _conv_bn_relu_batch(x, layer)
+        if l7_sum is not None:
+            l7_sum[start:end] = x.reshape(end - start, 15, 128).sum(axis=1, dtype=np.float32)
+        in_flat = x.reshape(end - start, 1920).astype(np.int32)
+        out_i32 = (in_flat @ w8.T + b8[None, :]).astype(np.int32)
+        raw = out_i32.astype(np.float64) * eps[None, :]
+        px[start:end] = raw[:, 0]
+        py[start:end] = -raw[:, 1] * raw[:, 0] if eff_mode == "unorm" else raw[:, 1]
+    if l7_sum is not None:
+        return px, py, l7_sum
+    return px, py
+
+
+def load_stnet_c_weights(header_path: str | Path) -> dict[str, Any]:
+    """Parse deployed C weights from `stnet_weights.h` for bit-accurate policy emulation."""
+    text = Path(header_path).read_text(encoding="utf-8")
+
+    def _def_float(name: str) -> float:
+        m = re.search(rf"#define\s+{name}\s+\(([^)]+)f\)", text)
+        if not m:
+            raise ValueError(f"Missing {name} in {header_path}")
+        return float(m.group(1))
+
+    def _def_int(name: str) -> int:
+        m = re.search(rf"#define\s+{name}\s+\(?(\d+)\)?", text)
+        if not m:
+            raise ValueError(f"Missing {name} in {header_path}")
+        return int(m.group(1))
+
+    def _arr_f32(name: str) -> np.ndarray:
+        m = re.search(rf"static const float {name}\[\d+\]\s*=\s*\{{([^}}]+)\}};", text, re.S)
+        if not m:
+            raise ValueError(f"Missing array {name} in {header_path}")
+        vals = [float(tok.rstrip("f")) for tok in re.findall(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?f", m.group(1))]
+        return np.asarray(vals, dtype=np.float32)
+
+    vis_dim = _def_int("STNET_VIS_DIM")
+    state_dim = _def_int("STNET_STATE_DIM")
+    in_dim = _def_int("STNET_POL_IN_DIM")
+    h1_dim = _def_int("STNET_POL_H1_DIM")
+    h2_dim = _def_int("STNET_POL_H2_DIM")
+    out_dim = _def_int("STNET_POL_OUT_DIM")
+
+    out: dict[str, Any] = {
+        "act7_scale": np.float32(_def_float("STNET_ACT7_SCALE")),
+        "state_dim": state_dim,
+        "vis_dim": vis_dim,
+        "w0": _arr_f32("stnet_pol_w0").reshape(h1_dim, in_dim),
+        "b0": _arr_f32("stnet_pol_b0"),
+        "w1": _arr_f32("stnet_pol_w1").reshape(h2_dim, h1_dim),
+        "b1": _arr_f32("stnet_pol_b1"),
+        "w2": _arr_f32("stnet_pol_w2").reshape(out_dim, h2_dim),
+        "b2": _arr_f32("stnet_pol_b2"),
+    }
+    if vis_dim > 0:
+        vis_in = _def_int("STNET_VIS_IN_DIM")
+        out["vp_w"] = _arr_f32("stnet_vp_w").reshape(vis_dim, vis_in)
+        out["vp_b"] = _arr_f32("stnet_vp_b")
+    return out
+
+
+def compute_stnet_c_vis_feats(c_weights: dict[str, Any], l7_sum: np.ndarray) -> np.ndarray | None:
+    """Compute quantized GAP-fusion visual features matching `stnet_compute_vis_feat`."""
+    if c_weights["vis_dim"] <= 0:
+        return None
+    scale = np.float32(c_weights["act7_scale"] / np.float32(15.0))
+    scaled = l7_sum.astype(np.float32) * scale
+    vis = scaled @ c_weights["vp_w"].T + c_weights["vp_b"][None, :]
+    return np.maximum(vis, np.float32(0.0))
+
+
+def eval_stnet_c_policy(c_weights: dict[str, Any], state9: np.ndarray, vis_feat: np.ndarray | None) -> int:
+    """Evaluate deployed `stnet_eval_policy` MLP on a single state9 + vis_feat vector."""
+    s = state9.astype(np.float32)
+    in_vec = np.concatenate([s, vis_feat.astype(np.float32)], axis=0) if vis_feat is not None else s
+    h1 = np.maximum(c_weights["w0"] @ in_vec + c_weights["b0"], np.float32(0.0))
+    h2 = np.maximum(c_weights["w1"] @ h1 + c_weights["b1"], np.float32(0.0))
+    q = c_weights["w2"] @ h2 + c_weights["b2"]
+    return 1 if float(q[1]) > float(q[0]) else 0
+
+
+
 def _safe_corr(a: np.ndarray, b: np.ndarray) -> float:
     if len(a) < 2 or float(np.std(a)) < 1e-9 or float(np.std(b)) < 1e-9:
         return float("nan")

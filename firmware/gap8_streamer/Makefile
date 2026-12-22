@@ -17,9 +17,9 @@ APP_CFLAGS  += -g -O2 -fno-indirect-inlining -flto
 APP_LDFLAGS += -g -Wl,--print-memory-usage -flto
 
 APP_SRCS += main.c
-APP_SRCS += $(GAP_ROOT)/lib/camera.c $(GAP_ROOT)/lib/camera/himax.c $(GAP_ROOT)/lib/cluster.c $(GAP_ROOT)/lib/crc32.c $(GAP_ROOT)/lib/debug.c $(GAP_ROOT)/lib/rng.c $(GAP_ROOT)/lib/soc.c $(GAP_ROOT)/lib/streamer.c $(GAP_ROOT)/lib/time.c $(GAP_ROOT)/lib/trace.c $(GAP_ROOT)/lib/queue.c
-APP_SRCS += $(GAP_ROOT)/lib/cpx/cpx.c $(GAP_ROOT)/lib/cpx/cpx_spi.c
-APP_SRCS += $(GAP_ROOT)/lib/uart.c $(GAP_ROOT)/lib/uart_protocol.c
+APP_SRCS += $(GAP_ROOT)/lib/camera.c $(GAP_ROOT)/lib/camera/himax.c $(GAP_ROOT)/lib/cluster.c $(GAP_ROOT)/lib/crc32.c $(GAP_ROOT)/lib/debug.c $(GAP_ROOT)/lib/rng.c $(GAP_ROOT)/lib/soc.c streamer.c $(GAP_ROOT)/lib/time.c $(GAP_ROOT)/lib/trace.c $(GAP_ROOT)/lib/queue.c
+APP_SRCS += $(GAP_ROOT)/lib/cpx/cpx.c cpx_spi.c
+APP_SRCS += $(GAP_ROOT)/lib/uart.c uart_protocol.c
 
 include $(NETWORK_DIR)/network.mk
 include $(RULES_DIR)/pmsis_rules.mk
