@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Per-frame analysis instrumentation.
 
-Merges, for every saved frame: GAP8 Frontnet raw, Frontnet+KF, Server (full 160x160 and crop 160x96)
+Merges, for every saved frame: GAP8 STnet raw, STnet+KF, Server (full 160x160 and crop 160x96)
 readings (+server KF), Wi-Fi/radio telemetry (ping etc.) into ONE table (`frame_table.csv`) and builds a
 self-contained interactive viewer (`frame_explorer.html`) to step through frames and inspect every value.
 
@@ -37,7 +37,7 @@ def _predict_dory_xy(dory_dir: Path, session_dir: Path, frame_files: pd.Series, 
     import torch
     import torch.nn.functional as F
     from offload.models.dory_export import _load_hex_layers, parse_network_c_metadata
-    from offload.models.gap8_frontnet import preprocess_frame_for_gap8
+    from offload.models.stnet_backbone import preprocess_frame_for_gap8
 
     imgs = []
     for rel in frame_files:
@@ -88,7 +88,7 @@ def build_frame_table(session_dir: Path, dory_dir: Path | None = None) -> pd.Dat
     frames = pd.read_csv(session_dir / "frames.csv")
     out = frames.copy()
     out["t_s"] = out["host_rx_ts_s"] - float(out["host_rx_ts_s"].iloc[0])
-    # Frontnet raw (aligned) = gap8_x/y/z/phi ; with Kalman = gap8_kf_*
+    # STnet raw (aligned) = gap8_x/y/z/phi ; with Kalman = gap8_kf_*
     for tag, fname, pick in (("full", "unified_full_160x160.csv", UNIFIED_PICK),
                              ("crop", "unified_crop_160x96.csv", CROP_PICK)):
         p = session_dir / fname
@@ -111,7 +111,7 @@ def build_frame_table(session_dir: Path, dory_dir: Path | None = None) -> pd.Dat
         out["new_xy_kf_vx"] = kf["vx"]
         out["new_xy_kf_vy"] = kf["vy"]
 
-    # Differences Server(full) - Frontnet (and Server(full) - New XY)
+    # Differences Server(full) - STnet (and Server(full) - New XY)
     if "full_srv_x" in out.columns:
         det = out["full_srv_detected"] == 1
         out["diff_x_srv_minus_gap8"] = np.where(det, out["full_srv_x"] - out["gap8_x"], np.nan)
@@ -196,7 +196,7 @@ function show(){ig.imageSmoothingEnabled=true;ig.imageSmoothingQuality="high";
    if(D.new_xy_kf_x){const d=proj(D.new_xy_kf_x[cur],D.new_xy_kf_y[cur],zRef);if(d){ig.fillStyle="#f472b6";ig.beginPath();ig.arc(d[0]*k,d[1]*k,3.5,0,7);ig.fill()}}
    ig.lineWidth=1}};
  im.src=IMGDIR+"/"+D.frame_file[cur].split("/").pop();}
-const SEC=[["STOCK FRONTNET (GAP8)",["gap8_x","gap8_y","gap8_z","gap8_phi"],"o"],["STOCK FRONTNET + KALMAN",["gap8_kf_x","gap8_kf_y","gap8_kf_z","gap8_kf_phi","gap8_kf_vx","gap8_kf_vy"],"g"],
+const SEC=[["STOCK ONBOARD (GAP8)",["gap8_x","gap8_y","gap8_z","gap8_phi"],"o"],["STOCK ONBOARD + KALMAN",["gap8_kf_x","gap8_kf_y","gap8_kf_z","gap8_kf_phi","gap8_kf_vx","gap8_kf_vy"],"g"],
 ["NEW XY INT8 (GAP8)",["new_xy_x","new_xy_y"],"y"],["NEW XY + KALMAN",["new_xy_kf_x","new_xy_kf_y","new_xy_kf_vx","new_xy_kf_vy"],"p"],
 ["SERVER 160x160",["full_srv_detected","full_srv_x","full_srv_y","full_srv_z","full_srv_phi","full_score","full_srv_infer_ms","full_srv_kf_x","full_srv_kf_y","full_srv_kf_phi"],"c"],
 ["SERVER crop 160x96",["crop_srv_detected","crop_srv_x","crop_srv_y","crop_srv_phi","crop_score","crop_srv_infer_ms"],"m"],
@@ -228,7 +228,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--session-dir", required=True)
     ap.add_argument("--out-dir", default=None, help="Default: <session-dir>")
-    ap.add_argument("--dory-dir", default="models/gap8_frontnet_xy_dory", help="Optional DORY model dir to overlay + KF (empty to skip)")
+    ap.add_argument("--dory-dir", default="firmware/gap8_streamer/networks/stnet_gap8", help="Optional DORY model dir to overlay + KF (empty to skip)")
     args = ap.parse_args()
 
     sdir = Path(args.session_dir)

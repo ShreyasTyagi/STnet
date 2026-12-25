@@ -12,7 +12,7 @@ __pycache__/
 # Excluded local reference directory
 kalman 2/
 
-# Large datasets & recorded sessions (recreatable via scripts/download_pulp_frontnet_data.py and capture_session.py)
+# Large datasets & recorded sessions (recreatable via scripts/download_idsia_data.py and capture_session.py)
 data/
 
 # Experiment outputs & sweeps
@@ -28,7 +28,13 @@ models/*.zip
 models/*.torchscript
 
 # Firmware build artifacts (rebuilt via scripts/build_flash_*.sh)
+vendor/crazyflie-firmware/
 firmware/*/BUILD/
+firmware/*/build/
+firmware/*/built-in.o
+firmware/*/.built-in.o.cmd
+firmware/*/src/*.o
+firmware/*/src/.*.cmd
 firmware/*/bin/
 firmware/*/cf2.bin
 firmware/*/cf2.dfu

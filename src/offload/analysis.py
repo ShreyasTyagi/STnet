@@ -60,7 +60,7 @@ def _err_stats(pred: np.ndarray, gt: np.ndarray) -> dict[str, float]:
 
 
 def _ensure_kf_columns(df: pd.DataFrame, srv_r_xx: float = 0.0025) -> pd.DataFrame:
-    """Compute gap8_kf_* and srv_kf_* columns via 1:1 Frontnet KF if missing or all-NaN."""
+    """Compute gap8_kf_* and srv_kf_* columns via 1:1 STnet KF if missing or all-NaN."""
     has_gkf = (
         all(c in df.columns for c in ("gap8_kf_x", "gap8_kf_y", "gap8_kf_phi"))
         and bool(df["gap8_kf_x"].notna().any())
@@ -452,7 +452,7 @@ def _safe_pearsonr(a: np.ndarray, b: np.ndarray) -> float:
 
 
 def compute_direct_comparison(df: pd.DataFrame) -> dict[str, Any]:
-    """Compare GAP8 Frontnet vs. Server directly without requiring ground truth."""
+    """Compare GAP8 STnet vs. Server directly without requiring ground truth."""
     df_kf = _ensure_kf_columns(df)
     if df_kf.empty:
         return {

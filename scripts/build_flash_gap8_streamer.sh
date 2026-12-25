@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 #
-# Build and flash the GAP8 streamer (NanoCockpit pulp-frontnet overlay with
-# hardware Auto-Exposure enabled via HIMAX_AE=1 by default) so the AI-deck
-# streams 160x160 Himax frames + live GAP8 Frontnet predictions.
+# Build and flash the GAP8 STnet streamer (hardware Auto-Exposure enabled via
+# HIMAX_AE=1 by default) so the AI-deck runs STnet + kalman 2 onboard and
+# selectively offloads 160x160 Himax frames over Wi-Fi.
 #
 # Usage:
 #   HIMAX_AE=1 ./scripts/build_flash_gap8_streamer.sh [build|flash]
@@ -28,11 +28,11 @@ GAP_SDK_VERSION="${GAP_SDK_VERSION:-3.8.1}"
 UBUNTU_VERSION="${UBUNTU_VERSION:-22.04}"
 GAP_CONFIG="${GAP_CONFIG:-ai_deck}"
 HIMAX_AE="${HIMAX_AE:-1}"
-NETWORK_NAME="${NETWORK_NAME:-frontnet-160x32-bgaug}"
+NETWORK_NAME="${NETWORK_NAME:-stnet_gap8}"
 GAPY_OPENOCD_CABLE_GAP8="${GAPY_OPENOCD_CABLE_GAP8:-interface/ftdi/olimex-arm-usb-tiny-h.cfg}"
 IMAGE="registry.gitlab.com/eliacereda/gapsdk:${UBUNTU_VERSION}-${GAP_SDK_VERSION}"
 
-echo "==> NanoCockpit GAP8 pulp-frontnet overlay (${ACTION}, HIMAX_AE=${HIMAX_AE}, NETWORK_NAME=${NETWORK_NAME})"
+echo "==> GAP8 STnet streamer (${ACTION}, HIMAX_AE=${HIMAX_AE}, NETWORK_NAME=${NETWORK_NAME})"
 echo "    App dir: ${APP_DIR}"
 echo "    Image:   ${IMAGE}"
 

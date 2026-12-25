@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Train, INT8-QAT calibrate, DORY-export, and benchmark a (x, y)-only clothing-invariant GAP8 160x32 Frontnet."""
+"""Train, INT8-QAT calibrate, DORY-export, and benchmark a (x, y)-only clothing-invariant GAP8 160x32 STnet."""
 
 from __future__ import annotations
 
@@ -40,18 +40,18 @@ from offload.models.dory_export import (  # noqa: E402
     export_gap8_dory_160x32,
     parse_network_c_metadata,
 )
-from offload.models.gap8_frontnet import (  # noqa: E402
-    Gap8Frontnet,
+from offload.models.stnet_backbone import (  # noqa: E402
+    STnetBackbone,
     calibrate_act_alphas,
-    decode_frontnet_outputs,
-    export_pulp_frontnet_checkpoint,
+    decode_pose_outputs,
+    export_backbone_checkpoint,
     forward_int8_sim,
     generate_gap8_postprocess_header,
-    load_pulp_frontnet_backbone,
+    load_backbone_weights,
 )
-from train_gap8_frontnet import (  # noqa: E402
+from train_stnet_backbone import (  # noqa: E402
     ClipData,
-    Gap8FrontnetDataset,
+    BackbonePoseDataset,
     PairedClothingDataset,
     compute_xy_only_loss,
     load_distillation_sessions,
@@ -79,7 +79,7 @@ def _worker_init_fn(_worker_id: int) -> None:
         info.dataset._rng = np.random.default_rng(int(info.seed) % (2**32))
 
 
-def _zero_unused_fc_rows(model: Gap8Frontnet) -> None:
+def _zero_unused_fc_rows(model: STnetBackbone) -> None:
     """Keep z and phi linear rows exactly zero since only (x, y) is predicted."""
     with torch.no_grad():
         if model.fc.weight.shape[0] > 2:
@@ -92,7 +92,7 @@ def _zero_unused_fc_rows(model: Gap8Frontnet) -> None:
         model.fc.bias.grad[2:].zero_()
 
 
-def _ema_update(ema_model: Gap8Frontnet, model: Gap8Frontnet, decay: float) -> None:
+def _ema_update(ema_model: STnetBackbone, model: STnetBackbone, decay: float) -> None:
     one_minus = 1.0 - float(decay)
     with torch.no_grad():
         for p_ema, p_src in zip(ema_model.parameters(), model.parameters()):
@@ -106,7 +106,7 @@ def _ema_update(ema_model: Gap8Frontnet, model: Gap8Frontnet, decay: float) -> N
 
 
 def _recalibrate_bn(
-    model: Gap8Frontnet,
+    model: STnetBackbone,
     images_u8: np.ndarray,
     device: torch.device,
     max_samples: int = 3000,
@@ -187,7 +187,7 @@ def compute_xy_metrics(
 
 
 def predict_fp32(
-    model: Gap8Frontnet,
+    model: STnetBackbone,
     images_u8: np.ndarray,
     head_mode: str,
     device: torch.device,
@@ -200,7 +200,7 @@ def predict_fp32(
         for i in range(0, len(images_u8), batch_size):
             xb = torch.from_numpy(images_u8[i : i + batch_size].astype(np.float32)).unsqueeze(1).to(device)
             raw = model(xb)
-            px, py, _, _ = decode_frontnet_outputs(raw, head_mode=head_mode)
+            px, py, _, _ = decode_pose_outputs(raw, head_mode=head_mode)
             px_list.append(px.cpu().numpy())
             py_list.append(py.cpu().numpy())
     model.train(was_training)
@@ -258,9 +258,9 @@ def make_calib_loader(images_u8: np.ndarray, targets_4: np.ndarray, batch_size: 
     if n > max_samples:
         rng = np.random.default_rng(seed)
         idx = np.sort(rng.choice(n, size=max_samples, replace=False))
-        ds = Gap8FrontnetDataset(images_u8[idx], targets_4[idx], augment=False)
+        ds = BackbonePoseDataset(images_u8[idx], targets_4[idx], augment=False)
     else:
-        ds = Gap8FrontnetDataset(images_u8, targets_4, augment=False)
+        ds = BackbonePoseDataset(images_u8, targets_4, augment=False)
     return DataLoader(ds, batch_size=batch_size, shuffle=False, num_workers=0)
 
 
@@ -481,10 +481,10 @@ def write_benchmark_report(summary: dict[str, Any], out_dir: Path) -> None:
     quant_mode = summary["training"]["selected_quant_mode"]
 
     md_lines = [
-        "# GAP8 (x, y)-Only Clothing-Invariant 160x32 Frontnet Benchmark Report",
+        "# GAP8 (x, y)-Only Clothing-Invariant 160x32 STnet Benchmark Report",
         "",
         "## 1. Configuration & Data Splits",
-        f"- **Architecture**: Exact 8-layer `Gap8Frontnet` (`160x32`, `(1, 96, 160)` raw `[0, 255]` input, DORY weights `{FLASH_WEIGHTS_SIZE_160X32:,} B` = {summary['export']['weights_bin_bytes']:,} B verified)",
+        f"- **Architecture**: Exact 8-layer `STnetBackbone` (`160x32`, `(1, 96, 160)` raw `[0, 255]` input, DORY weights `{FLASH_WEIGHTS_SIZE_160X32:,} B` = {summary['export']['weights_bin_bytes']:,} B verified)",
         f"- **Head & Supervision**: `head_mode='unorm'` (`y = -u_norm * x`), **only `(x, y)` supervised** (`fc.weight[2:] = 0, fc.bias[2:] = 0`), log-depth + Smooth-L1 `(x, u_norm, y)` + paired clothing consistency (`weight={summary['config']['consistency_weight']}`).",
         f"- **Training regimen**: `epochs={total_ep}` (max `{summary['config']['epochs']}`, early-stop `patience={summary['config']['patience']}`, best EMA checkpoint at **epoch {best_ep}**), quant selection: **`{quant_mode}`**.",
         "",
@@ -513,8 +513,8 @@ def write_benchmark_report(summary: dict[str, Any], out_dir: Path) -> None:
                 f"## Benchmark: {suite_title}",
                 _table_md(
                     [
-                        ("Stock PULP-Frontnet FP32", res["stock_fp32"][suite_key]),
-                        ("Stock PULP-Frontnet INT8 DORY", res["stock_dory"][suite_key]),
+                        ("Stock Onboard Baseline FP32", res["stock_fp32"][suite_key]),
+                        ("Stock Onboard Baseline INT8 DORY", res["stock_dory"][suite_key]),
                         ("New XY-Invariant FP32 (EMA)", res["new_fp32"][suite_key]),
                         ("New XY-Invariant INT8 DORY", res["new_dory"][suite_key]),
                     ]
@@ -550,7 +550,7 @@ def write_benchmark_report(summary: dict[str, Any], out_dir: Path) -> None:
 
     html_body = [
         "<!doctype html><html><head><meta charset='utf-8'>",
-        "<title>GAP8 XY Clothing-Invariant Frontnet Benchmark</title>",
+        "<title>GAP8 XY Clothing-Invariant STnet Benchmark</title>",
         "<style>body{font-family:system-ui,sans-serif;max-width:1180px;margin:24px auto;padding:0 16px;color:#111827;line-height:1.5}",
         "table{border-collapse:collapse;width:100%;margin:12px 0;font-size:13px}",
         "th,td{border:1px solid #cbd5e1;padding:6px 8px;text-align:right}th:first-child,td:first-child{text-align:left}",
@@ -564,16 +564,16 @@ def write_benchmark_report(summary: dict[str, Any], out_dir: Path) -> None:
 def main(argv: list[str] | None = None) -> dict[str, Any]:
     parser = argparse.ArgumentParser(description="Full (x, y)-only clothing-invariant GAP8 160x32 training & benchmark")
     parser.add_argument("--ae1-dir", default="data/ae1_session")
-    parser.add_argument("--idsia-train", default="data/pulp_frontnet/160x96OthersTrainsetAug.pickle")
-    parser.add_argument("--idsia-test", default="data/pulp_frontnet/160x96StrangersTestset.pickle")
-    parser.add_argument("--pretrained", default="/home/shreyastyagi/pulp-frontnet/PyTorch/Models/Frontnet160x32.pt")
+    parser.add_argument("--idsia-train", default="data/idsia_mocap/160x96OthersTrainsetAug.pickle")
+    parser.add_argument("--idsia-test", default="data/idsia_mocap/160x96StrangersTestset.pickle")
+    parser.add_argument("--pretrained", default="models/stnet_backbone.pt")
     parser.add_argument("--stock-dory-dir", default=str(DEFAULT_DORY_TEMPLATE_DIR))
     parser.add_argument("--out-dir", default="results/gap8_xy_benchmark")
-    parser.add_argument("--ckpt-path", default="models/gap8_frontnet_xy.pt")
-    parser.add_argument("--dory-dir", default="models/gap8_frontnet_xy_dory")
+    parser.add_argument("--ckpt-path", default="models/stnet_backbone.pt")
+    parser.add_argument("--dory-dir", default="firmware/gap8_streamer/networks/stnet_gap8")
     parser.add_argument(
         "--firmware-dory-dir",
-        default="firmware/gap8_streamer/networks/gap8_frontnet_xy",
+        default="firmware/gap8_streamer/networks/stnet_gap8",
         help="Optional GAP8 streamer custom network directory (empty to skip)",
     )
     parser.add_argument("--epochs", type=int, default=25)
@@ -637,9 +637,9 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     comb_te_imgs = np.concatenate([ae1_te_imgs, st_te_imgs], axis=0)
     comb_te_tgts = np.concatenate([ae1_te_tgts, st_te_tgts], axis=0)
 
-    # 2. Evaluate Stock PULP-Frontnet FP32 & INT8 DORY baselines first (cached for fast resume)
-    stock_fp32 = Gap8Frontnet.from_config("160x32", head_mode="direct", dropout=0.0).to(device)
-    load_pulp_frontnet_backbone(stock_fp32, args.pretrained, load_fc_if_matching=True)
+    # 2. Evaluate Stock Onboard Baseline FP32 & INT8 DORY baselines first (cached for fast resume)
+    stock_fp32 = STnetBackbone.from_config("160x32", head_mode="direct", dropout=0.0).to(device)
+    load_backbone_weights(stock_fp32, args.pretrained, load_fc_if_matching=True)
 
     if (not args.fresh) and stock_cache_path.exists():
         c = np.load(stock_cache_path)
@@ -741,8 +741,8 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     id_va_loader = DataLoader(PairedClothingDataset(id_va_imgs, id_va_tgts, augment=False, paired=False), batch_size=int(args.batch_size), shuffle=False)
 
     # 4. Initialize new XY-only 160x32 model with warm backbone & warm-started fc[:2], zeroed fc[2:]
-    model = Gap8Frontnet.from_config("160x32", head_mode="unorm", dropout=float(args.dropout)).to(device)
-    loaded, skipped = load_pulp_frontnet_backbone(model, args.pretrained, load_fc_if_matching=False)
+    model = STnetBackbone.from_config("160x32", head_mode="unorm", dropout=float(args.dropout)).to(device)
+    loaded, skipped = load_backbone_weights(model, args.pretrained, load_fc_if_matching=False)
     with torch.no_grad():
         model.fc.weight.data[0].copy_(stock_fp32.fc.weight.data[0])
         model.fc.weight.data[1].copy_(-stock_fp32.fc.weight.data[1] / 1.5)
@@ -757,7 +757,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=float(args.lr), weight_decay=float(args.weight_decay))
 
-    def _eval_loader_loss_and_xy(m: Gap8Frontnet, dl: DataLoader) -> tuple[float, dict[str, float]]:
+    def _eval_loader_loss_and_xy(m: STnetBackbone, dl: DataLoader) -> tuple[float, dict[str, float]]:
         m.eval()
         loss_sum = 0.0
         n_tot = 0
@@ -770,7 +770,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
                 bs = int(t1.shape[0])
                 loss_sum += float(loss.item()) * bs
                 n_tot += bs
-                px, py, _, _ = decode_frontnet_outputs(raw, head_mode="unorm")
+                px, py, _, _ = decode_pose_outputs(raw, head_mode="unorm")
                 pxs.append(px.cpu().numpy())
                 pys.append(py.cpu().numpy())
                 gxs.append(tgt5[:, 0].cpu().numpy())
@@ -923,7 +923,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     id_bn_idx = np.sort(rng_bn.choice(len(id_tr_imgs), size=min(1500, len(id_tr_imgs)), replace=False))
     bn_cal_imgs = np.concatenate([ae1_tr_imgs[ae_bn_idx], id_tr_imgs[id_bn_idx]], axis=0)
 
-    def _guarded_recalibrate_bn(m: Gap8Frontnet, bn_seed: int, tag: str) -> None:
+    def _guarded_recalibrate_bn(m: STnetBackbone, bn_seed: int, tag: str) -> None:
         pre_score = 0.5 * _eval_loader_loss_and_xy(m, ae1_va_loader)[1]["mae_xy"] + 0.5 * _eval_loader_loss_and_xy(m, id_va_loader)[1]["mae_xy"]
         pre_state = {k_: v_.detach().cpu().clone() for k_, v_ in m.state_dict().items()}
         _recalibrate_bn(m, bn_cal_imgs, device, max_samples=len(bn_cal_imgs), batch_size=int(args.batch_size), seed=bn_seed)
@@ -936,7 +936,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         else:
             print(f"[bn-{tag}] Accepted 50/50 BN recal (post={post_score:.4f}m <= pre={pre_score:.4f}m)")
 
-    best_fp32 = Gap8Frontnet.from_config("160x32", head_mode="unorm", dropout=float(args.dropout)).to(device)
+    best_fp32 = STnetBackbone.from_config("160x32", head_mode="unorm", dropout=float(args.dropout)).to(device)
     best_fp32.load_state_dict(best_state)
     _zero_unused_fc_rows(best_fp32)
     _guarded_recalibrate_bn(best_fp32, args.seed, "fp32")
@@ -1028,7 +1028,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
                     for i in range(0, len(va_im), int(args.batch_size)):
                         xb = torch.from_numpy(va_im[i : i + int(args.batch_size)].astype(np.float32)).unsqueeze(1).to(device)
                         rw = forward_int8_sim(qat_model, xb, qat_alphas, w_bits=8, a_bits=8)
-                        px_, py_, _, _ = decode_frontnet_outputs(rw, head_mode="unorm")
+                        px_, py_, _, _ = decode_pose_outputs(rw, head_mode="unorm")
                         pxl.append(px_.cpu().numpy())
                         pyl.append(py_.cpu().numpy())
                     return compute_xy_metrics(np.concatenate(pxl), np.concatenate(pyl), va_tg[:, 0], va_tg[:, 1])["mae_xy"]
@@ -1096,8 +1096,8 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
 
     ckpt_path = Path(args.ckpt_path)
     ckpt_path.parent.mkdir(parents=True, exist_ok=True)
-    pulp_path = ckpt_path.with_name(f"{ckpt_path.stem}.pulp_frontnet.pt")
-    export_pulp_frontnet_checkpoint(final_model, epoch=best_epoch, out_path=pulp_path)
+    pulp_path = ckpt_path.with_name(f"{ckpt_path.stem}.backbone.pt")
+    export_backbone_checkpoint(final_model, epoch=best_epoch, out_path=pulp_path)
     header_path = ckpt_path.with_name(f"{ckpt_path.stem}_gap8_postprocess.h")
     generate_gap8_postprocess_header(head_mode="unorm", out_path=header_path)
 

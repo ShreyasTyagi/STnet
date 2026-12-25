@@ -1,5 +1,5 @@
-"""Task 1: Run NPU server model + deployed GAP8 STnet on PULP-Frontnet train set.
-Task 2: Compare deployed GAP8 STnet vs Stock PULP-Frontnet on labeled StrangersTestset.
+"""Task 1: Run NPU server model + deployed GAP8 STnet on IDSIA Baseline train set.
+Task 2: Compare deployed GAP8 STnet vs Stock Onboard Baseline on labeled StrangersTestset.
 """
 
 from __future__ import annotations
@@ -148,16 +148,16 @@ def eval_stnet_quantized_on_dataset(
 def main() -> None:
     stnet_dory = Path("firmware/gap8_streamer/networks/stnet_gap8")
     stock_dory = Path(DEFAULT_DORY_TEMPLATE_DIR)
-    xy_dory = Path("models/gap8_frontnet_xy_dory")
+    xy_dory = Path("firmware/gap8_streamer/networks/stnet_gap8")
     c_weights = load_stnet_c_weights(stnet_dory / "inc/stnet_weights.h")
 
     # ---- TASK 2: Labeled StrangersTestset ----
     print("=== StrangersTestset: 160x96StrangersTestset.pickle (4,028 labeled test frames) ===", flush=True)
-    te_imgs, te_gt = load_pulp_pickle("data/pulp_frontnet/160x96StrangersTestset.pickle")
+    te_imgs, te_gt = load_pulp_pickle("data/idsia_mocap/160x96StrangersTestset.pickle")
     t2_results = {}
     for label, ddir in [
-        ("Stock PULP-Frontnet (INT8 DORY)", stock_dory),
-        ("XY-DORY Frontnet (INT8 DORY)", xy_dory),
+        ("Stock Onboard Baseline (INT8 DORY)", stock_dory),
+        ("XY-DORY STnet (INT8 DORY)", xy_dory),
         ("Deployed STnet (stnet_gap8 INT8 DORY)", stnet_dory),
     ]:
         px, py = run_dory_xy_batch(ddir, te_imgs)
@@ -168,14 +168,14 @@ def main() -> None:
             flush=True,
         )
 
-    # ---- TASK 1: PULP-Frontnet Train Set (160x96OthersTrainsetAug.pickle) ----
+    # ---- TASK 1: IDSIA Baseline Train Set (160x96OthersTrainsetAug.pickle) ----
     print("\n=== Train Set: 160x96OthersTrainsetAug.pickle (26,290 train frames) ===", flush=True)
-    tr_imgs, tr_gt = load_pulp_pickle("data/pulp_frontnet/160x96OthersTrainsetAug.pickle")
+    tr_imgs, tr_gt = load_pulp_pickle("data/idsia_mocap/160x96OthersTrainsetAug.pickle")
 
     px_stock, py_stock = run_dory_xy_batch(stock_dory, tr_imgs)
     m_stock = metrics_xy(px_stock, py_stock, tr_gt)
     print(
-        f"Stock PULP-Frontnet (INT8 DORY)        | RMSE_xy={m_stock['rmse_xy']:.4f}m (x={m_stock['rmse_x']:.4f}, y={m_stock['rmse_y']:.4f}) | MAE={m_stock['mae_xy']:.4f}m | n={m_stock['n']}",
+        f"Stock Onboard Baseline (INT8 DORY)        | RMSE_xy={m_stock['rmse_xy']:.4f}m (x={m_stock['rmse_x']:.4f}, y={m_stock['rmse_y']:.4f}) | MAE={m_stock['mae_xy']:.4f}m | n={m_stock['n']}",
         flush=True,
     )
 

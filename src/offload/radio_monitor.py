@@ -28,8 +28,8 @@ RADIO_CSV_FIELDS = [
     "cf_radio_rx_uc",
     "cf_radio_rx_uc_per_s",
     "cf_vbat_v",
-    "cf_frontnet_latency_ms",
-    "cf_frontnet_hz",
+    "cf_onboard_latency_ms",
+    "cf_onboard_hz",
     "cf_kf_us",
 ]
 
@@ -51,7 +51,7 @@ def _percentile(vals: list[float], p: float) -> float:
 
 
 class RadioLinkMonitor:
-    """Monitors Crazyradio link_statistics (10 Hz) and Crazyflie radio/battery/frontnet logs (20 Hz)."""
+    """Monitors Crazyradio link_statistics (10 Hz) and Crazyflie radio/battery/backbone logs (20 Hz)."""
 
     def __init__(
         self,
@@ -140,8 +140,8 @@ class RadioLinkMonitor:
             _upd("cf_radio_rssi", self._cf_rssis)
             _upd("cf_radio_connected")
             _upd("cf_vbat_v", self._vbats)
-            _upd("cf_frontnet_latency_ms", self._cf_fn_lat_ms)
-            _upd("cf_frontnet_hz", self._cf_fn_hz)
+            _upd("cf_onboard_latency_ms", self._cf_fn_lat_ms)
+            _upd("cf_onboard_hz", self._cf_fn_hz)
             _upd("cf_kf_us")
 
             if "cf_radio_rx_uc" in stats and stats["cf_radio_rx_uc"] is not None:
@@ -284,11 +284,11 @@ class RadioLinkMonitor:
                 ],
             ),
             (
-                "offload_frontnet",
+                "offload_onboard",
                 [
-                    ("frontnet.inf_latency", "cf_frontnet_latency_ms", "uint32_t"),
-                    ("frontnet.update_frequency", "cf_frontnet_hz", "uint8_t"),
-                    ("frontnet.kf_us", "cf_kf_us", "uint32_t"),
+                    ("track.inf_latency", "cf_onboard_latency_ms", "uint32_t"),
+                    ("track.update_frequency", "cf_onboard_hz", "uint8_t"),
+                    ("track.kf_us", "cf_kf_us", "uint32_t"),
                 ],
             ),
         ]
@@ -428,8 +428,8 @@ class RadioLinkMonitor:
             "cf_radio_rssi_mean": None if not cf_rssi else round(sum(cf_rssi) / len(cf_rssi), 2),
             "cf_radio_rx_uc_delta": self._rx_uc_total,
             "cf_vbat_mean_v": None if not vbats else round(sum(vbats) / len(vbats), 3),
-            "cf_frontnet_latency_med_ms": None if not fn_lat else round(_percentile(fn_lat, 50.0), 2),
-            "cf_frontnet_hz_mean": None if not fn_hz else round(sum(fn_hz) / len(fn_hz), 1),
+            "cf_onboard_latency_med_ms": None if not fn_lat else round(_percentile(fn_lat, 50.0), 2),
+            "cf_onboard_hz_mean": None if not fn_hz else round(sum(fn_hz) / len(fn_hz), 1),
         }
 
     def write_summary(self, path: str | Path | None = None) -> Path:

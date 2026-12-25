@@ -1,4 +1,4 @@
-"""STNet: Merged GAP8 Frontnet (x, y) + Double DQN offloading policy (action)."""
+"""STNet: Merged GAP8 STnet (x, y) + Double DQN offloading policy (action)."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from pathlib import Path
 import torch
 import torch.nn as nn
 
-from offload.models.gap8_frontnet import Gap8Frontnet
+from offload.models.stnet_backbone import STnetBackbone
 from offload.rl.dqn import QNetwork
 
 
@@ -23,40 +23,41 @@ class STNet(nn.Module):
       action: (B,) int64 (0 = keep GAP8, 1 = offload full frame)
     """
 
-    def __init__(self, frontnet: Gap8Frontnet, policy: QNetwork) -> None:
+    def __init__(self, backbone: STnetBackbone, policy: QNetwork) -> None:
         super().__init__()
         self.name = "STNet"
-        self.frontnet = frontnet
+        self.backbone = backbone
         self.policy = policy
 
     @classmethod
     def from_checkpoints(
         cls,
-        frontnet_ckpt: str | Path = "models/gap8_frontnet_xy.pt",
-        policy_ckpt: str | Path = "results/rl_offload/dqn_state_lam_0.10.pt",
+        backbone_ckpt: str | Path = "models/stnet_backbone.pt",
+        policy_ckpt: str | Path = "results/rl_clean/dqn_state9_lam0.10.pt",
     ) -> "STNet":
-        f_ck = torch.load(frontnet_ckpt, map_location="cpu", weights_only=False)
-        frontnet = Gap8Frontnet.from_config(
+        f_ck = torch.load(backbone_ckpt, map_location="cpu", weights_only=False)
+        backbone = STnetBackbone.from_config(
             f_ck.get("config_name", "160x32"),
             head_mode=f_ck.get("head_mode", "unorm"),
             dropout=0.0,
         )
-        frontnet.load_state_dict(f_ck["fp32_ema_state_dict"])
-        frontnet.eval()
+        sd = f_ck["model_state_dict"] if "model_state_dict" in f_ck else f_ck["fp32_ema_state_dict"]
+        backbone.load_state_dict(sd)
+        backbone.eval()
 
         p_ck = torch.load(policy_ckpt, map_location="cpu", weights_only=False)
         policy = QNetwork(int(p_ck["state_dim"]), int(p_ck["n_actions"]))
         policy.load_state_dict(p_ck["state_dict"])
         policy.eval()
 
-        return cls(frontnet=frontnet, policy=policy)
+        return cls(backbone=backbone, policy=policy)
 
     def forward(
         self, frame: torch.Tensor, history6: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        raw = self.frontnet(frame)
+        raw = self.backbone(frame)
         x = raw[:, 0]
-        if self.frontnet.head_mode in ("unorm", "unorm_sincos"):
+        if self.backbone.head_mode in ("unorm", "unorm_sincos"):
             y = -raw[:, 1] * x
         else:
             y = raw[:, 1]
@@ -65,47 +66,47 @@ class STNet(nn.Module):
         action = torch.argmax(q, dim=-1)
         return x, y, action
 
-    def save(self, path: str | Path = "models/stnet.pt") -> None:
+    def save(self, path: str | Path = "models/STnet.pt") -> None:
         torch.save(
             {
                 "name": self.name,
                 "config_name": "160x32",
-                "head_mode": self.frontnet.head_mode,
+                "head_mode": self.backbone.head_mode,
                 "state_dim": int(self.policy.net[0].in_features),
                 "n_actions": int(self.policy.net[-1].out_features),
-                "frontnet_state_dict": self.frontnet.state_dict(),
+                "backbone_state_dict": self.backbone.state_dict(),
                 "policy_state_dict": self.policy.state_dict(),
             },
             path,
         )
 
     @classmethod
-    def load(cls, path: str | Path = "models/stnet.pt") -> "STNet":
+    def load(cls, path: str | Path = "models/STnet.pt") -> "STNet":
         ck = torch.load(path, map_location="cpu", weights_only=False)
-        frontnet = Gap8Frontnet.from_config(
+        backbone = STnetBackbone.from_config(
             ck.get("config_name", "160x32"),
             head_mode=ck.get("head_mode", "unorm"),
             dropout=0.0,
         )
-        frontnet.load_state_dict(ck["frontnet_state_dict"])
-        frontnet.eval()
+        backbone.load_state_dict(ck["backbone_state_dict"])
+        backbone.eval()
         policy = QNetwork(int(ck["state_dim"]), int(ck["n_actions"]))
         policy.load_state_dict(ck["policy_state_dict"])
         policy.eval()
-        return cls(frontnet=frontnet, policy=policy)
+        return cls(backbone=backbone, policy=policy)
 
 
 UNIFIED_ARCHS = ("direct_concat", "gap_fusion", "bottleneck")
 
 
-class UnifiedFrontnetSTNet(nn.Module):
+class UnifiedSTNet(nn.Module):
     """Single unified GAP8-compatible NN taking (frame_160x96, prior7) -> (x, y, action).
 
     Unlike two-stage STNet, all 7 auxiliary inputs are known *before* running
     the CNN on frame t:
       prior7 = [prev_x, prev_y, kf_x, kf_y, age_s, busy, last_rtt_s]
 
-    In a single forward pass, the Frontnet CNN trunk + pose head predicts (x, y),
+    In a single forward pass, the STnet CNN trunk + pose head predicts (x, y),
     computes the 9-dim KF state [x, y, x-prev_x, y-prev_y, kf_x-x, kf_y-y, age_s, busy, last_rtt_s],
     and fuses it (optionally with pooled/bottleneck visual features) into the Q-head.
 
@@ -134,14 +135,14 @@ class UnifiedFrontnetSTNet(nn.Module):
         self.prior_dim = int(prior_dim)
         state_dim = 2 + self.prior_dim  # x, y, dx, dy, innov_x, innov_y, age_s, busy[, last_rtt_s]
 
-        self.frontnet = Gap8Frontnet.from_config(
+        self.backbone = STnetBackbone.from_config(
             config_name=self.config_name,
             head_mode=self.head_mode,
             dropout=0.0,
         )
 
-        feat_dim = self.frontnet.fc_nodes  # 1920 for 160x32
-        feat_ch = self.frontnet.c * 4      # 128 for 160x32
+        feat_dim = self.backbone.fc_nodes  # 1920 for 160x32
+        feat_ch = self.backbone.c * 4      # 128 for 160x32
 
         if self.arch == "direct_concat":
             self.vis_pool = None
@@ -184,19 +185,20 @@ class UnifiedFrontnetSTNet(nn.Module):
             )
 
     @classmethod
-    def from_pretrained_frontnet(
+    def from_pretrained_backbone(
         cls,
         arch: str = "gap_fusion",
-        frontnet_ckpt: str | Path = "models/gap8_frontnet_xy.pt",
+        backbone_ckpt: str | Path = "models/stnet_backbone.pt",
         policy_ckpt: str | Path | None = None,
-    ) -> "UnifiedFrontnetSTNet":
-        f_ck = torch.load(frontnet_ckpt, map_location="cpu", weights_only=False)
+    ) -> "UnifiedSTNet":
+        f_ck = torch.load(backbone_ckpt, map_location="cpu", weights_only=False)
         model = cls(
             arch=arch,
             config_name=f_ck.get("config_name", "160x32"),
             head_mode=f_ck.get("head_mode", "unorm"),
         )
-        model.frontnet.load_state_dict(f_ck["fp32_ema_state_dict"])
+        sd = f_ck["model_state_dict"] if "model_state_dict" in f_ck else f_ck["fp32_ema_state_dict"]
+        model.backbone.load_state_dict(sd)
         if policy_ckpt is not None and arch == "direct_concat":
             p_ck = torch.load(policy_ckpt, map_location="cpu", weights_only=False)
             model.policy_head.load_state_dict(p_ck["state_dict"])
@@ -214,9 +216,9 @@ class UnifiedFrontnetSTNet(nn.Module):
         self, frame: torch.Tensor, prior: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return (raw_pose, x, y, q_values) in one forward pass."""
-        feat = self.frontnet._forward_trunk(frame)
+        feat = self.backbone._forward_trunk(frame)
         flat = feat.flatten(1)
-        raw_pose = self.frontnet.fc(flat)
+        raw_pose = self.backbone.fc(flat)
         x, y = self._decode_xy(raw_pose)
 
         # prior = [prev_x, prev_y, kf_x, kf_y, age_s, busy, (last_rtt_s)]
@@ -265,7 +267,7 @@ class UnifiedFrontnetSTNet(nn.Module):
         torch.save(payload, path)
 
     @classmethod
-    def load(cls, path: str | Path) -> "UnifiedFrontnetSTNet":
+    def load(cls, path: str | Path) -> "UnifiedSTNet":
         ck = torch.load(path, map_location="cpu", weights_only=False)
         model = cls(
             arch=ck["arch"],
@@ -279,4 +281,4 @@ class UnifiedFrontnetSTNet(nn.Module):
         return model
 
 
-STnet = UnifiedFrontnetSTNet
+STnet = UnifiedSTNet

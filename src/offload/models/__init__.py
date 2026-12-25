@@ -2,21 +2,21 @@
 
 from .base import PoseCandidate, PoseEstimator, PosePrediction, select_target_person
 from .dory_export import export_gap8_dory_160x32, run_dory_hex_emulator
-from .gap8_frontnet import (
-    FRONTNET_CONFIGS,
-    Gap8Frontnet,
-    Gap8FrontnetRunner,
-    decode_frontnet_outputs,
+from .stnet_backbone import (
+    BACKBONE_CONFIGS,
+    STnetBackbone,
+    STnetBackboneRunner,
+    decode_pose_outputs,
 )
 
 __all__ = [
-    "FRONTNET_CONFIGS",
-    "Gap8Frontnet",
-    "Gap8FrontnetRunner",
+    "BACKBONE_CONFIGS",
+    "STnetBackbone",
+    "STnetBackboneRunner",
     "PoseCandidate",
     "PoseEstimator",
     "PosePrediction",
-    "decode_frontnet_outputs",
+    "decode_pose_outputs",
     "export_gap8_dory_160x32",
     "run_dory_hex_emulator",
     "select_target_person",

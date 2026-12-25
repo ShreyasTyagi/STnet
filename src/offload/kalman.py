@@ -1,4 +1,4 @@
-"""1:1 port of NanoCockpit / kalman 2 Frontnet Kalman filter plus delay/Allan helpers."""
+"""1:1 port of NanoCockpit / kalman 2 STnet Kalman filter plus delay/Allan helpers."""
 
 from __future__ import annotations
 
@@ -56,7 +56,7 @@ class Odometry:
 
 
 def normalize_angle(alpha: float) -> float:
-    """Wrap angle to [-pi, pi] matching NanoCockpit frontnet_kf.c."""
+    """Wrap angle to [-pi, pi] matching NanoCockpit stnet_runtime.h."""
     alpha = math.fmod(alpha, 2.0 * math.pi)
     if alpha > math.pi:
         alpha -= 2.0 * math.pi
@@ -106,7 +106,7 @@ class KfD1:
 
 
 @dataclass
-class FrontnetKf:
+class PoseKf:
     x: KfD1
     y: KfD1
     z: KfD1
@@ -115,16 +115,16 @@ class FrontnetKf:
     last_update: Optional[float] = None
 
 
-def frontnet_kf_default_config(
+def pose_kf_default_config(
     r_xx_xy: float = 0.012,
     r_xx_z: float = 0.024,
     r_xx_phi: float = 0.080,
     q_vv_xy: float = 16.0,
     q_vv_z: float = 6.0,
     q_vv_phi: float = 16.0,
-) -> FrontnetKf:
-    """Exact NanoCockpit / Attempt-3 Frontnet KF defaults (configurable R/Q)."""
-    return FrontnetKf(
+) -> PoseKf:
+    """Exact NanoCockpit / Attempt-3 STnet KF defaults (configurable R/Q)."""
+    return PoseKf(
         bypass_filter=False,
         x=KfD1(
             angle=False,
@@ -176,7 +176,7 @@ def _kf_d1_update(kf: KfD1, x_new: float, dt: float) -> None:
     kf.state.p_vv = p_vv_ - p_xv_ * p_xv_ / s
 
 
-def frontnet_kf_update(kf: FrontnetKf, subject_pose: Pose) -> Odometry:
+def pose_kf_update(kf: PoseKf, subject_pose: Pose) -> Odometry:
     if kf.bypass_filter:
         return set_odom_from_pose(subject_pose)
 
@@ -235,9 +235,9 @@ def run_kf_on_series(
     r_xx_z: float = 0.024,
     r_xx_phi: float = 0.080,
 ) -> dict[str, np.ndarray]:
-    """Run the 4-axis Frontnet KF over a time series, propagating prediction on invalid frames."""
+    """Run the 4-axis STnet KF over a time series, propagating prediction on invalid frames."""
     n = len(timestamps_s)
-    kf = frontnet_kf_default_config(r_xx_xy=r_xx_xy, r_xx_z=r_xx_z, r_xx_phi=r_xx_phi)
+    kf = pose_kf_default_config(r_xx_xy=r_xx_xy, r_xx_z=r_xx_z, r_xx_phi=r_xx_phi)
     fx = np.full(n, np.nan, dtype=np.float64)
     fy = np.full(n, np.nan, dtype=np.float64)
     fz = np.full(n, np.nan, dtype=np.float64)
@@ -271,7 +271,7 @@ def run_kf_on_series(
             position=Point(timestamp=t, x=xv, y=yv, z=zv),
             attitude=Attitude(timestamp=t, yaw=phiv),
         )
-        odom = frontnet_kf_update(kf, pose)
+        odom = pose_kf_update(kf, pose)
         fx[i] = odom.pose.position.x
         fy[i] = odom.pose.position.y
         fz[i] = odom.pose.position.z
@@ -357,7 +357,7 @@ def compute_subject_pose_in_odom_frame(
     inf_phi: float,
     timestamp_s: float,
 ) -> Pose:
-    """Exact port of NanoCockpit frontnet_main.c :: computeSubjectPoseInOdomFrame()."""
+    """Exact port of NanoCockpit tracking_min3d.c :: computeSubjectPoseInOdomFrame()."""
     cos_y = math.cos(drone_yaw)
     sin_y = math.sin(drone_yaw)
     return Pose(

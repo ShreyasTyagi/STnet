@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build complete Two-Model Frame Check & PULP-Frontnet dataset reports for ae1_session."""
+"""Build complete Two-Model Frame Check & IDSIA Baseline dataset reports for ae1_session."""
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ from generate_eyeball_sheet import generate_all_eyeball_sheets  # noqa: E402
 from generate_html_report import build_html_report  # noqa: E402
 from offload.analysis import compute_direct_comparison, compute_glitch_stats  # noqa: E402
 from offload.kalman import run_kf_on_series  # noqa: E402
-from train_gap8_frontnet import load_distillation_sessions  # noqa: E402
+from train_stnet_backbone import load_distillation_sessions  # noqa: E402
 
 
 def _slugify(name: str) -> str:
@@ -261,7 +261,7 @@ def _build_reports(
         else None
     )
 
-    # 4. Load PULP-Frontnet dataset summary & check trainable ae1 distillation yield
+    # 4. Load IDSIA Baseline dataset summary & check trainable ae1 distillation yield
     pulp_summary = json.loads(pulp_summary_path.read_text(encoding="utf-8")) if pulp_summary_path.exists() else {}
     dist_clips = load_distillation_sessions(ae1_dir, target_h=96, target_w=160, min_score=0.25, max_jump_m=0.35)
     dist_total = sum(len(c.images) for c in dist_clips)
@@ -269,7 +269,7 @@ def _build_reports(
 
     # Build Markdown master report
     lines: list[str] = [
-        "# AE=1 Session Evaluation & PULP-Frontnet Dataset Report",
+        "# AE=1 Session Evaluation & IDSIA Baseline Dataset Report",
         "",
         f"Generated: `{datetime.now().isoformat(timespec='seconds')}`",
         "",
@@ -320,7 +320,7 @@ def _build_reports(
 
     lines.extend([
         "",
-        "## 3. Official IDSIA PULP-Frontnet Datasets vs. `ae1_session` Distillation Labels",
+        "## 3. Official IDSIA IDSIA Baseline Datasets vs. `ae1_session` Distillation Labels",
         "",
         f"Filtered `ae1_session` distillation yield (`score >= 0.25`, `max_jump_m <= 0.35`): **{dist_total} frames** across {len(dist_clips)} clip(s).",
         "",
@@ -396,7 +396,7 @@ def _build_reports(
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>AE=1 Session &amp; PULP-Frontnet Dataset Index</title>
+<title>AE=1 Session &amp; IDSIA Baseline Dataset Index</title>
 <style>
   body {{ font-family: system-ui, -apple-system, sans-serif; background: #0d1117; color: #e6edf3; margin: 24px; }}
   h1, h2 {{ color: #f0f6fc; }}
@@ -409,7 +409,7 @@ def _build_reports(
 </style>
 </head>
 <body>
-<h1>AE=1 Session ({ae1_agg['n_frames']} Frames) &amp; PULP-Frontnet Dataset Report</h1>
+<h1>AE=1 Session ({ae1_agg['n_frames']} Frames) &amp; IDSIA Baseline Dataset Report</h1>
 <p class="note">Generated {html_lib.escape(datetime.now().isoformat(timespec='seconds'))} |
 <a href="compare_full/report.md">compare_full/report.md</a> |
 <a href="dataset_and_eval_report.md">dataset_and_eval_report.md</a> |
@@ -421,7 +421,7 @@ Distilled trainable frames (score &ge; 0.25, jump-filtered): <strong>{dist_total
   <tbody>{''.join(clip_cards)}</tbody>
 </table>
 
-<h2>2. Downloaded IDSIA PULP-Frontnet Datasets (<code>data/pulp_frontnet</code>)</h2>
+<h2>2. Downloaded IDSIA IDSIA Baseline Datasets (<code>data/idsia_mocap</code>)</h2>
 <table>
   <thead><tr><th>File</th><th>SHA256</th><th>Samples</th><th>Shape</th><th>p50 / p95</th><th>x p05..p95</th><th>y p05..p95</th><th>z med</th><th>phi p05..p95</th></tr></thead>
   <tbody>{''.join(pulp_rows)}</tbody>
@@ -440,7 +440,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ae1-dir", default="data/ae1_session", help="AE=1 capture session root")
     parser.add_argument("--out-dir", default="results/ae1_session", help="Output report directory")
-    parser.add_argument("--pulp-summary", default="data/pulp_frontnet/dataset_summary.json", help="PULP dataset summary JSON")
+    parser.add_argument("--pulp-summary", default="data/idsia_mocap/dataset_summary.json", help="PULP dataset summary JSON")
     parser.add_argument("--baseline-clip", default="data/session_20261210_164913/striped_full_seleves", help="Optional AE=0 baseline clip")
     args = parser.parse_args()
     _build_reports(

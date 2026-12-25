@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate a self-contained dark-theme HTML report comparing GAP8 Frontnet, Server models, KF, and Wi-Fi link telemetry."""
+"""Generate a self-contained dark-theme HTML report comparing GAP8 STnet, Server models, KF, and Wi-Fi link telemetry."""
 
 from __future__ import annotations
 
@@ -710,7 +710,7 @@ def build_html_report(
     checklist.append(
         (
             "pass" if (g_stats_x["jitter_red_pct"] > 50.0 and g_stats_y["jitter_red_pct"] > 50.0) else "warn",
-            "Kalman Filter Smoothness (GAP8 Frontnet)",
+            "Kalman Filter Smoothness (GAP8 STnet)",
             f"Jitter RMS reduction — X: {_fmt(g_stats_x['jitter_red_pct'], '+.1f')}% "
             f"(TV {_fmt(g_stats_x['tv_red_pct'], '+.1f')}%), "
             f"Y: {_fmt(g_stats_y['jitter_red_pct'], '+.1f')}%, Phi: {_fmt(g_stats_phi['jitter_red_pct'], '+.1f')}%",
@@ -801,7 +801,7 @@ def build_html_report(
             )
 
     _add_model_block(
-        "GAP8 Frontnet (160x96)",
+        "GAP8 STnet (160x96)",
         kf_base,
         "gap8",
         100.0,
@@ -994,7 +994,7 @@ def build_html_report(
     # Brightened sample thumbnails
     thumbs = _select_sample_thumbnails(sdir, df_frames if not df_frames.empty else kf_base, df_full, df_crop, max_thumbs=6)
 
-    page_title = title or f"Frontnet vs. Server & Wi-Fi Link Verification Report ({sdir.name})"
+    page_title = title or f"STnet vs. Server & Wi-Fi Link Verification Report ({sdir.name})"
     ch_freq = manifest.get("wifi_summary", {}).get("channel_freq_mhz") or (int(dfn["channel_freq_mhz"].iloc[0]) if "channel_freq_mhz" in dfn.columns and not dfn.empty else "N/A")
     ch_w = manifest.get("wifi_summary", {}).get("channel_width_mhz") or (int(dfn["channel_width_mhz"].iloc[0]) if "channel_width_mhz" in dfn.columns and not dfn.empty else "N/A")
 
@@ -1139,7 +1139,7 @@ def build_html_report(
     To capture genuine channel variation, keep the drone powered with Crazyradio plugged in and walk it 5–15 m away, behind a wall/corner, and optionally run background AP load (e.g. <code>iperf3</code>).
   </div>
 
-  <h2>GAP8 Frontnet vs. Server Models &amp; Kalman Filter Statistics</h2>
+  <h2>GAP8 STnet vs. Server Models &amp; Kalman Filter Statistics</h2>
   <table>
     <thead>
       <tr>

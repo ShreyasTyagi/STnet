@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One-command GAP8 Frontnet vs. Server model comparison (zero calibration required)."""
+"""One-command GAP8 STnet vs. Server model comparison (zero calibration required)."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ def _fmt_num(val: float, fmt_s: str, scale: float = 1.0) -> str:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dir", default="data", help="Root folder containing captured sessions (default: data)")
-    parser.add_argument("--backend", choices=["metrabs", "nlf", "resnet18", "gap8_frontnet"], default="metrabs")
+    parser.add_argument("--backend", choices=["metrabs", "nlf", "resnet18", "gap8_backbone"], default="metrabs")
     parser.add_argument("--model-path", default="models/metrabs_mob3l_y4t", help="Server model path")
     parser.add_argument("--variants", nargs="+", choices=["full", "crop"], default=["full", "crop"],
                         help="Evaluate full 160x160 and/or top-cropped 160x96")

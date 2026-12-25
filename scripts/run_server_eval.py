@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import math
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -60,6 +62,162 @@ UNIFIED_COLUMNS = [
     "wifi_signal_dbm",
 ]
 
+RAW_LABEL_COLUMNS = [
+    "seq",
+    "frame_file",
+    "gap8_ts_us",
+    "ts_s",
+    "wifi_ping_ms",
+    "wifi_rx_bitrate_mbps",
+    "frame_bytes",
+    "srv_detected",
+    "srv_x",
+    "srv_y",
+    "srv_z",
+    "srv_phi",
+    "score",
+    "num_detections",
+    "srv_infer_ms",
+]
+
+
+def _compute_ts_s_u32_wrap(ts_us_arr: np.ndarray) -> np.ndarray:
+    """Convert uint32 microsecond timestamps to monotonic seconds handling wrap-around."""
+    n = len(ts_us_arr)
+    ts_s = np.zeros(n, dtype=np.float64)
+    for i in range(1, n):
+        delta_us = (int(ts_us_arr[i]) - int(ts_us_arr[i - 1])) & 0xFFFFFFFF
+        ts_s[i] = ts_s[i - 1] + delta_us * 1e-6
+    return ts_s
+
+
+def evaluate_session_raw_only(
+    session_dir: Path,
+    sessions_root: Path,
+    out_root: Path,
+    estimator: PoseEstimator,
+    rebuild_estimator_fn,
+    K: np.ndarray,
+    dist: Optional[np.ndarray],
+    undistort: bool = True,
+    limit: int = 0,
+    npu_retries: int = 3,
+) -> tuple[Path, PoseEstimator]:
+    """Run raw MeTRAbs inference on full 160x160 frames and write unmodified raw_metrabs_labels.csv."""
+    csv_in = session_dir / "frames_with_gt.csv"
+    if not csv_in.exists():
+        csv_in = session_dir / "frames.csv"
+    if not csv_in.exists():
+        raise FileNotFoundError(f"Neither frames_with_gt.csv nor frames.csv found in {session_dir}")
+
+    df = pd.read_csv(csv_in)
+    if limit > 0:
+        df = df.iloc[:limit].copy()
+
+    rel = session_dir.resolve().relative_to(sessions_root.resolve())
+    out_path = out_root / rel / "raw_metrabs_labels.csv"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    ts_us_arr = df["gap8_ts_us"].to_numpy(dtype=np.int64)
+    ts_s_arr = _compute_ts_s_u32_wrap(ts_us_arr)
+
+    if hasattr(estimator, "reset_tracking"):
+        estimator.reset_tracking()
+    prev_xy: Optional[tuple[float, float]] = None
+    miss_streak = 0
+    dist_arg = dist if (undistort and dist is not None) else None
+
+    out_rows: list[dict[str, Any]] = []
+    n_total = len(df)
+    for row_idx, (_, row) in enumerate(df.iterrows()):
+        frame_file = str(row["frame_file"])
+        img_path = session_dir / frame_file
+        gray = cv2.imread(str(img_path), cv2.IMREAD_GRAYSCALE)
+        seq = int(row["seq"])
+        has_fb = "frame_bytes" in row and pd.notna(row["frame_bytes"])
+
+        if gray is None:
+            pred = PosePrediction.empty(infer_ms=float("nan"))
+            frame_bytes = int(row["frame_bytes"]) if has_fb else 0
+        else:
+            frame_bytes = int(row["frame_bytes"]) if has_fb else int(gray.size)
+            pred = None
+            for attempt in range(1, max(1, int(npu_retries)) + 1):
+                try:
+                    if isinstance(estimator, (MetrabsRunner, MetrabsOvRunner)):
+                        pred = estimator.predict(gray, K, prev_xy=prev_xy, dist=dist_arg)
+                    else:
+                        frame_in, K_in = (undistort_frame(gray, K, dist) if dist_arg is not None else (gray, K))
+                        pred = estimator.predict(frame_in, K_in, prev_xy=prev_xy)
+                    break
+                except RuntimeError as exc:
+                    print(
+                        f"[WARN] NPU error on {rel} seq={seq} (attempt {attempt}/{npu_retries}): {exc}",
+                        flush=True,
+                    )
+                    if attempt >= max(1, int(npu_retries)):
+                        raise
+                    del estimator
+                    gc.collect()
+                    estimator = rebuild_estimator_fn()
+                    if hasattr(estimator, "reset_tracking"):
+                        estimator.reset_tracking()
+            assert pred is not None
+            if pred.detected:
+                prev_xy = (pred.x, pred.y)
+                miss_streak = 0
+            else:
+                miss_streak += 1
+                if miss_streak > 15:
+                    prev_xy = None
+
+        out_rows.append(
+            {
+                "seq": seq,
+                "frame_file": frame_file,
+                "gap8_ts_us": int(ts_us_arr[row_idx]),
+                "ts_s": float(ts_s_arr[row_idx]),
+                "wifi_ping_ms": float(row["wifi_ping_ms"])
+                if "wifi_ping_ms" in row and pd.notna(row["wifi_ping_ms"])
+                else float("nan"),
+                "wifi_rx_bitrate_mbps": float(row["wifi_rx_bitrate_mbps"])
+                if "wifi_rx_bitrate_mbps" in row and pd.notna(row["wifi_rx_bitrate_mbps"])
+                else float("nan"),
+                "frame_bytes": frame_bytes,
+                "srv_detected": int(pred.detected),
+                "srv_x": pred.x if pred.detected else float("nan"),
+                "srv_y": pred.y if pred.detected else float("nan"),
+                "srv_z": pred.z if pred.detected else float("nan"),
+                "srv_phi": pred.phi if pred.detected else float("nan"),
+                "score": pred.score,
+                "num_detections": pred.num_detections,
+                "srv_infer_ms": pred.infer_ms,
+            }
+        )
+        if (row_idx + 1) % 1000 == 0 or (row_idx + 1) == n_total:
+            det_so_far = sum(r["srv_detected"] for r in out_rows)
+            print(
+                f"  [raw] {rel}: {row_idx + 1}/{n_total} frames (det={det_so_far}/{row_idx + 1} = {100.0 * det_so_far / (row_idx + 1):.1f}%)",
+                flush=True,
+            )
+
+    out_df = pd.DataFrame(out_rows, columns=RAW_LABEL_COLUMNS)
+    tmp_path = out_path.with_suffix(".csv.tmp")
+    out_df.to_csv(tmp_path, index=False)
+    os.replace(tmp_path, out_path)
+
+    det_cnt = int((out_df["srv_detected"] == 1).sum())
+    det_pct = 100.0 * det_cnt / max(1, len(out_df))
+    infer_valid = out_df["srv_infer_ms"].dropna()
+    med_ms = float(infer_valid.median()) if len(infer_valid) else float("nan")
+    p95_ms = float(infer_valid.quantile(0.95)) if len(infer_valid) else float("nan")
+    print(
+        f"[raw-done] {str(rel):<48} | n={len(out_df):>5} | det={det_cnt:>5} ({det_pct:5.1f}%) | "
+        f"infer med={med_ms:5.1f}ms p95={p95_ms:5.1f}ms -> {out_path}",
+        flush=True,
+    )
+    return out_path, estimator
+
 
 def build_estimator(args: argparse.Namespace) -> PoseEstimator:
     if args.backend == "metrabs":
@@ -105,10 +263,10 @@ def build_estimator(args: argparse.Namespace) -> PoseEstimator:
             threads=args.threads,
             warmup=True,
         )
-    if args.backend == "gap8_frontnet":
-        from offload.models.gap8_frontnet import Gap8FrontnetRunner
+    if args.backend == "gap8_backbone":
+        from offload.models.stnet_backbone import STnetBackboneRunner
 
-        return Gap8FrontnetRunner(
+        return STnetBackboneRunner(
             model_path=args.model_path,
             threads=args.threads,
             warmup=True,
@@ -378,7 +536,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--session-dir", default=None, help="Single capture session directory")
     parser.add_argument("--sessions-root", default=None, help="Root folder containing multiple session directories")
-    parser.add_argument("--backend", choices=["metrabs", "metrabs_ov", "nlf", "resnet18", "gap8_frontnet"], default="metrabs")
+    parser.add_argument("--backend", choices=["metrabs", "metrabs_ov", "nlf", "resnet18", "gap8_backbone"], default="metrabs")
     parser.add_argument("--ov-device", default="NPU", help="OpenVINO device for metrabs_ov (NPU, GPU, CPU)")
     parser.add_argument("--model-path", default="models/metrabs_mob3l_y4t", help="Path to model directory/checkpoint")
     parser.add_argument("--calib", default=None, help="Optional calibration YAML/JSON (defaults to official HM01B0-MNA datasheet)")
@@ -422,6 +580,9 @@ def main() -> None:
     parser.add_argument("--threads", type=int, default=8, help="CPU inference thread count")
     parser.add_argument("--limit", type=int, default=0, help="Limit frames per session (0 = all)")
     parser.add_argument("--srv-r-xx", type=float, default=0.0025, help="Server KF measurement variance r_xx [m^2] for x,y")
+    parser.add_argument("--raw-only", action="store_true", help="Write unmodified raw_metrabs_labels.csv under --out-root (no KF/filtering)")
+    parser.add_argument("--out-root", default="results/raw_labels", help="Output root for --raw-only CSVs")
+    parser.add_argument("--npu-retries", type=int, default=3, help="Max NPU re-init retries per frame on RuntimeError")
     args = parser.parse_args()
 
     if args.calib:
@@ -436,14 +597,33 @@ def main() -> None:
             f"fx={K[0,0]:.2f}, fy={K[1,1]:.2f}, cx={K[0,2]:.2f}, cy={K[1,2]:.2f}, k1={dist[0]:.3f})"
         )
 
+    sessions_root = Path(args.sessions_root) if args.sessions_root else Path("data")
     sessions = discover_sessions(
         Path(args.session_dir) if args.session_dir else None,
-        Path(args.sessions_root) if args.sessions_root else None,
+        sessions_root,
     )
     if not sessions:
         raise SystemExit("No non-empty sessions with frames.csv found.")
 
     estimator = build_estimator(args)
+    if args.raw_only:
+        out_root = Path(args.out_root)
+        print(f"[raw-only] Labeling {len(sessions)} clip(s) -> {out_root}", flush=True)
+        for sdir in sessions:
+            _, estimator = evaluate_session_raw_only(
+                session_dir=sdir,
+                sessions_root=sessions_root,
+                out_root=out_root,
+                estimator=estimator,
+                rebuild_estimator_fn=lambda: build_estimator(args),
+                K=K,
+                dist=dist,
+                undistort=args.undistort,
+                limit=args.limit,
+                npu_retries=args.npu_retries,
+            )
+        return
+
     use_enhance = args.enhance.lower().strip() not in ("none", "raw", "nanocockpit")
     for sdir in sessions:
         for var in args.variants:

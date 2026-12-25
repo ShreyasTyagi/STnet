@@ -56,6 +56,24 @@ static streamer_frame_t offload_staging;
 static PI_FC_L1 volatile bool offload_tx_busy = false;
 static pi_task_t offload_done_task;
 
+#ifdef NETWORK_ONBOARD_INFERENCE
+static PI_FC_L1 volatile bool uart_tx_busy = false;
+static pi_task_t uart_tx_done_task;
+
+static PI_FC_L1 co_fn_ctx_t inference_ctx;
+static PI_FC_L1 co_event_t inference_done;
+static PI_FC_L1 bool inference_busy = false;
+static PI_FC_L1 frame_t *inference_frame = NULL;
+static PI_FC_L1 uint32_t inference_stm32_ts = 0;
+
+CO_FN_DECLARE(inference_task);
+
+static void uart_tx_done_cb(void *arg) {
+    (void)arg;
+    uart_tx_busy = false;
+}
+#endif
+
 static void *l2_buffer;
 static size_t l2_buffer_size;
 
@@ -67,23 +85,18 @@ static void offload_tx_done_cb(void *arg) {
     offload_tx_busy = false;
 }
 
-CO_FN_BEGIN(camera_callback, frame_t *, camera_frame)
+#ifdef NETWORK_ONBOARD_INFERENCE
+CO_FN_BEGIN(inference_task, void *, arg)
 {
-    static PI_FC_L1 frame_t *cur_frame;
-    static PI_FC_L1 uint32_t cur_stm32_ts;
+    (void)arg;
     static PI_FC_L1 co_event_t network_done;
-    static PI_FC_L1 co_event_t uart_done;
     static PI_FC_L1 float network_output[NETWORK_OUTPUT_COUNT];
 #ifdef USE_STNET_RUNTIME
     static PI_FC_L1 uint32_t last_us = 0;
 #endif
 
-    cur_frame = camera_frame;
-    cur_stm32_ts = latest_state.timestamp;
-
-#ifdef NETWORK_ONBOARD_INFERENCE
     trace_set(TRACE_USER_0, true);
-    network_run_async(cur_frame->buffer, l2_buffer, l2_buffer, l2_buffer_size, 0, &cluster, NULL, co_event_init(&network_done));
+    network_run_async(inference_frame->buffer, l2_buffer, l2_buffer, l2_buffer_size, 0, &cluster, NULL, co_event_init(&network_done));
     CO_WAIT(&network_done);
 
     network_dequantize_output(l2_buffer, network_output);
@@ -102,7 +115,7 @@ CO_FN_BEGIN(camera_callback, frame_t *, camera_frame)
         network_output[1],
         dt_s,
         now_us,
-        cur_frame->frame_id,
+        inference_frame->frame_id,
         !offload_tx_busy,
         &kf_x,
         &kf_y,
@@ -110,7 +123,7 @@ CO_FN_BEGIN(camera_callback, frame_t *, camera_frame)
     );
 
     latest_inference = (inference_stamped_msg_t) {
-        .stm32_timestamp = cur_stm32_ts,
+        .stm32_timestamp = inference_stm32_ts,
         .x = kf_x,
         .y = kf_y,
         .z = 0.0f,
@@ -119,7 +132,7 @@ CO_FN_BEGIN(camera_callback, frame_t *, camera_frame)
 #else
     int did_offload = 1;
     latest_inference = (inference_stamped_msg_t) {
-        .stm32_timestamp = cur_stm32_ts,
+        .stm32_timestamp = inference_stm32_ts,
         .x = network_output[0],
         .y = network_output[1],
         .z = network_output[2],
@@ -127,19 +140,19 @@ CO_FN_BEGIN(camera_callback, frame_t *, camera_frame)
     };
 #endif
 
-    // Fire-and-forget async offload: NEVER CO_WAIT on SPI/Wi-Fi inside camera_callback.
+    // Fire-and-forget async offload: NEVER CO_WAIT on SPI/Wi-Fi inside inference_task.
     if (did_offload && !offload_tx_busy) {
         offload_tx_busy = true;
         memcpy(
             offload_staging.payload->buffer,
-            cur_frame->buffer,
+            inference_frame->buffer,
             CAMERA_CROP_WIDTH * CAMERA_CROP_HEIGHT * CAMERA_CROP_BPP
         );
         streamer_send_staging_async(
             &streamer,
             &offload_staging,
-            cur_frame->frame_id,
-            cur_frame->frame_timestamp,
+            inference_frame->frame_id,
+            inference_frame->frame_timestamp,
             &latest_state, state_timestamp,
             &latest_tof, tof_timestamp,
             &latest_inference,
@@ -147,21 +160,50 @@ CO_FN_BEGIN(camera_callback, frame_t *, camera_frame)
         );
     }
 
-    uart_protocol_send_inference_async(&uart_protocol, &latest_inference, co_event_init(&uart_done));
-    CO_WAIT(&uart_done);
+    // Fire-and-forget UART1 !INF TX: NEVER stall inference on UART TX completion.
+    if (!uart_tx_busy) {
+        uart_tx_busy = true;
+        uart_protocol_send_inference_async(
+            &uart_protocol,
+            &latest_inference,
+            pi_task_callback(&uart_tx_done_task, uart_tx_done_cb, NULL)
+        );
+    }
+
+    inference_busy = false;
+}
+CO_FN_END()
+#endif
+
+CO_FN_BEGIN(camera_callback, frame_t *, camera_frame)
+{
+#ifdef NETWORK_ONBOARD_INFERENCE
+    while (inference_busy) {
+        CO_WAIT(&inference_done);
+    }
+    inference_busy = true;
+    inference_frame = camera_frame;
+    inference_stm32_ts = latest_state.timestamp;
+    co_fn_push_start(
+        &inference_ctx,
+        inference_task,
+        NULL,
+        co_event_init(&inference_done)
+    );
+    CO_WAIT(&inference_done);
 #else
     if (!offload_tx_busy) {
         offload_tx_busy = true;
         memcpy(
             offload_staging.payload->buffer,
-            cur_frame->buffer,
+            camera_frame->buffer,
             CAMERA_CROP_WIDTH * CAMERA_CROP_HEIGHT * CAMERA_CROP_BPP
         );
         streamer_send_staging_async(
             &streamer,
             &offload_staging,
-            cur_frame->frame_id,
-            cur_frame->frame_timestamp,
+            camera_frame->frame_id,
+            camera_frame->frame_timestamp,
             &latest_state, state_timestamp,
             &latest_tof, tof_timestamp,
             &latest_inference,

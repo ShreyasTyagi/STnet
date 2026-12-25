@@ -1,12 +1,10 @@
-APP = pulp_frontnet
+APP = stnet_gap8
 
 GAP_ROOT = $(CURDIR)/../../vendor/nanocockpit/src/gap
-APP_DIR = $(GAP_ROOT)/examples/pulp-frontnet/app
-NETWORK_NAME ?= frontnet-160x32-bgaug
-CUSTOM_NETWORK_DIR := $(CURDIR)/networks/$(NETWORK_NAME)
-NETWORK_DIR ?= $(if $(wildcard $(CUSTOM_NETWORK_DIR)/network.mk),$(CUSTOM_NETWORK_DIR),$(APP_DIR)/networks/$(NETWORK_NAME))
+NETWORK_NAME ?= stnet_gap8
+NETWORK_DIR ?= $(CURDIR)/networks/$(NETWORK_NAME)
 
-APP_CFLAGS  += -I$(CURDIR) -I$(GAP_ROOT)/lib -I$(APP_DIR)
+APP_CFLAGS  += -I$(CURDIR) -I$(GAP_ROOT)/lib
 ifdef HIMAX_AE
 APP_CFLAGS  += -DHIMAX_AE=$(HIMAX_AE)
 endif

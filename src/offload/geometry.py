@@ -198,7 +198,7 @@ def scale_intrinsics(
 
 
 def crop_top_96(frame: np.ndarray) -> np.ndarray:
-    """Crop a 160x160 Himax frame to the top 96 rows seen by GAP8 Frontnet.
+    """Crop a 160x160 Himax frame to the top 96 rows seen by GAP8 STnet.
 
     Note: K is unchanged because row 0 does not shift.
     """
@@ -335,3 +335,82 @@ def to_rgb_uint8(frame: np.ndarray) -> np.ndarray:
     if arr.ndim == 3 and arr.shape[2] == 3:
         return arr.astype(np.uint8, copy=False)
     raise ValueError(f"Unsupported frame shape {arr.shape}")
+
+
+def project_cf_to_pixel(
+    K: np.ndarray,
+    x_fwd: float,
+    y_left: float,
+    z_up: float,
+    dist: np.ndarray | None = None,
+    width: int = 160,
+    height: int = 160,
+) -> tuple[float, float, bool] | None:
+    """Project Crazyflie body-frame point [m] (x fwd, y left, z up) to pixel (u, v, in_frame)."""
+    xf, yl, zu = float(x_fwd), float(y_left), float(z_up)
+    if not (math.isfinite(xf) and math.isfinite(yl) and math.isfinite(zu)) or xf <= 0.15:
+        return None
+    xn = -yl / xf
+    yn = -zu / xf
+    if dist is not None and len(dist) > 0:
+        d_arr = np.asarray(dist, dtype=np.float64).reshape(-1)
+        # Clamp r^2 <= 2.5 to prevent radial polynomial foldback for k1 < 0 on extreme off-FOV poses.
+        r2 = min(xn * xn + yn * yn, 2.5)
+        k1 = float(d_arr[0])
+        k2 = float(d_arr[1]) if len(d_arr) > 1 else 0.0
+        radial = 1.0 + k1 * r2 + k2 * r2 * r2
+        xd = xn * radial
+        yd = yn * radial
+    else:
+        xd, yd = xn, yn
+    u = float(K[0, 0]) * xd + float(K[0, 2])
+    v = float(K[1, 1]) * yd + float(K[1, 2])
+    in_frame = (0.0 <= u < float(width)) and (0.0 <= v < float(height))
+    return u, v, in_frame
+
+
+def compute_frame_markers(
+    K: np.ndarray,
+    dist: np.ndarray | None,
+    gap8_xy: tuple[float, float],
+    gap8_z: float,
+    srv_detected: bool,
+    srv_xyz: tuple[float, float, float],
+    width: int = 160,
+    height: int = 160,
+) -> dict[str, Any]:
+    """Compute camera-frame pixel markers for Server (NPU MeTRAbs) and Online (GAP8 STnet) poses."""
+    w_i, h_i = int(width), int(height)
+    srv: dict[str, Any] | None = None
+    if srv_detected:
+        proj = project_cf_to_pixel(K, srv_xyz[0], srv_xyz[1], srv_xyz[2], dist=dist, width=w_i, height=h_i)
+        if proj is not None:
+            srv = {"u": round(proj[0], 2), "v": round(proj[1], 2), "in_frame": bool(proj[2])}
+
+    online: dict[str, Any] | None = None
+    gx, gy = float(gap8_xy[0]), float(gap8_xy[1])
+    gz = float(gap8_z)
+    has_z = math.isfinite(gz) and abs(gz) > 1e-4
+    if has_z:
+        proj = project_cf_to_pixel(K, gx, gy, gz, dist=dist, width=w_i, height=h_i)
+        if proj is not None:
+            online = {
+                "u": round(proj[0], 2),
+                "v": round(proj[1], 2),
+                "in_frame": bool(proj[2]),
+                "bearing_only": False,
+            }
+    else:
+        v_anchor = float(srv["v"]) if (srv is not None and srv["in_frame"]) else min(48.0, 0.5 * float(h_i))
+        yn_ref = (v_anchor - float(K[1, 2])) / float(K[1, 1])
+        proj = project_cf_to_pixel(K, gx, gy, -yn_ref * gx, dist=dist, width=w_i, height=h_i)
+        if proj is not None:
+            u_onb = proj[0]
+            online = {
+                "u": round(u_onb, 2),
+                "v": round(v_anchor, 2),
+                "in_frame": bool(0.0 <= u_onb < float(w_i)),
+                "bearing_only": True,
+            }
+
+    return {"frame_w": w_i, "frame_h": h_i, "srv": srv, "online": online}

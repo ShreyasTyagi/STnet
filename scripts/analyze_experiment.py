@@ -46,7 +46,7 @@ def _format_markdown_report(
     direct_overall: Optional[dict[str, Any]] = None,
 ) -> str:
     verdict_line = (
-        "## Comparison Summary: **GT-Free (Direct Frontnet vs. Server)**"
+        "## Comparison Summary: **GT-Free (Direct STnet vs. Server)**"
         if gate["verdict"] == "NO_GT"
         else f"## Gate Verdict: **{gate['verdict']} LIGHT**"
     )
@@ -69,7 +69,7 @@ def _format_markdown_report(
         lines.extend(
             [
                 "",
-                "## Direct Model Comparison (GAP8 Frontnet vs. Server)",
+                "## Direct Model Comparison (GAP8 STnet vs. Server)",
                 "",
                 "| Clip | N | Srv det% | Infer med/P95 (ms) | GAP8 Allan std_x (cm) | Srv Allan std_x (cm) | Mean(Srv-GAP8) dx | XY Diff MAE | Corr x | GAP8 Glitch% | Srv Glitch% |",
                 "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",

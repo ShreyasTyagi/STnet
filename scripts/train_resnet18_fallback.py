@@ -17,7 +17,7 @@ import torch.nn as nn
 from torch.utils.data import DataLoader, Dataset, random_split
 
 from offload.geometry import crop_top_96, enhance_grayscale
-from offload.models.resnet18_runner import ResNet18Frontnet
+from offload.models.resnet18_runner import ResNet18PoseNet
 
 
 def apply_clothing_invariant_augment(
@@ -265,7 +265,7 @@ def main() -> None:
     train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, num_workers=2)
     val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, num_workers=2)
 
-    model = ResNet18Frontnet(pretrained=True)
+    model = ResNet18PoseNet(pretrained=True)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     loss_fn = nn.SmoothL1Loss()
 

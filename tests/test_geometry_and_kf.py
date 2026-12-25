@@ -1,4 +1,4 @@
-"""Tests for coordinate mapping, intrinsics scaling/cropping, and Frontnet KF parity."""
+"""Tests for coordinate mapping, intrinsics scaling/cropping, and STnet KF parity."""
 
 from __future__ import annotations
 
@@ -27,8 +27,8 @@ from offload.kalman import (
     Pose,
     allan_first_diff_variance,
     compute_subject_pose_in_odom_frame,
-    frontnet_kf_default_config,
-    frontnet_kf_update,
+    pose_kf_default_config,
+    pose_kf_update,
     pack_filtered_pose,
     quat_xyzw_to_yaw,
     quatdecompress,
@@ -72,10 +72,10 @@ def test_crop_top_96_preserves_top_rows_and_intrinsics() -> None:
     assert np.allclose(K_scaled, [[210.0, 0.0, 159.0], [0.0, 212.0, 160.4], [0.0, 0.0, 1.0]])
 
 
-def test_frontnet_kf_step0_and_convergence() -> None:
-    kf = frontnet_kf_default_config()
+def test_pose_kf_step0_and_convergence() -> None:
+    kf = pose_kf_default_config()
     p0 = Pose(position=Point(timestamp=1.0, x=2.0, y=-0.5, z=0.1), attitude=Attitude(timestamp=1.0, yaw=0.2))
-    o0 = frontnet_kf_update(kf, p0)
+    o0 = pose_kf_update(kf, p0)
     # With p_xx=100, r_xx=0.012, step 0 snaps closely to measurement
     assert abs(o0.pose.position.x - 2.0) < 1e-3
     assert abs(o0.pose.position.y + 0.5) < 1e-3
@@ -86,7 +86,7 @@ def test_frontnet_kf_step0_and_convergence() -> None:
         t = 1.0 + k * dt
         x_true = 2.0 + 0.5 * (t - 1.0)
         pk = Pose(position=Point(timestamp=t, x=x_true, y=-0.5, z=0.1), attitude=Attitude(timestamp=t, yaw=0.2))
-        ok = frontnet_kf_update(kf, pk)
+        ok = pose_kf_update(kf, pk)
     assert abs(ok.pose.position.x - (2.0 + 0.5 * (59 * dt))) < 0.02
     assert abs(ok.twist.linear.x - 0.5) < 0.05
 
@@ -141,8 +141,8 @@ def test_quat_world_transform_and_pack() -> None:
     assert abs(pose.position.z - 0.9) < 1e-9
     assert abs(pose.attitude.yaw - (math.pi / 2.0 + 0.25 + math.pi)) < 1e-9
 
-    kf = frontnet_kf_default_config()
-    odom = frontnet_kf_update(kf, pose)
+    kf = pose_kf_default_config()
+    odom = pose_kf_update(kf, pose)
     b16 = pack_filtered_pose(odom)
     b20 = pack_filtered_pose(odom, stm32_ts_ms=4242)
     assert len(b16) == 16

@@ -12,6 +12,7 @@ import argparse
 from collections import deque
 import csv
 import json
+import math
 from pathlib import Path
 import struct
 import time
@@ -21,7 +22,7 @@ import cv2
 import numpy as np
 from aideck_cpx_streamer.cpx import StreamerClient
 
-from offload.geometry import default_himax_intrinsics
+from offload.geometry import compute_frame_markers, default_himax_intrinsics
 from offload.models.metrabs_ov_runner import MetrabsOvRunner
 
 
@@ -47,6 +48,65 @@ def _project_pt(K: np.ndarray, xyz_cf: tuple[float, float, float]) -> Optional[t
     return None
 
 
+def _draw_dashed_line(
+    img: np.ndarray,
+    p1: tuple[int, int],
+    p2: tuple[int, int],
+    color: tuple[int, int, int],
+    thickness: int = 1,
+    dash: int = 6,
+    gap: int = 4,
+) -> None:
+    x1, y1 = float(p1[0]), float(p1[1])
+    x2, y2 = float(p2[0]), float(p2[1])
+    dist_px = math.hypot(x2 - x1, y2 - y1)
+    if dist_px < 1.0:
+        return
+    step = float(dash + gap)
+    n_steps = int(dist_px // step) + 1
+    dx, dy = (x2 - x1) / dist_px, (y2 - y1) / dist_px
+    for i in range(n_steps):
+        s0 = i * step
+        s1 = min(dist_px, s0 + float(dash))
+        if s0 >= dist_px:
+            break
+        pt0 = (int(round(x1 + dx * s0)), int(round(y1 + dy * s0)))
+        pt1 = (int(round(x1 + dx * s1)), int(round(y1 + dy * s1)))
+        cv2.line(img, pt0, pt1, color, thickness, cv2.LINE_AA)
+
+
+def _draw_pill_cv(
+    img: np.ndarray,
+    text: str,
+    cx: int,
+    cy: int,
+    color: tuple[int, int, int],
+) -> None:
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    scale_f = 0.40
+    (tw, th), _ = cv2.getTextSize(text, font, scale_f, 1)
+    pad_x, pad_y = 4, 3
+    bw, bh = tw + pad_x * 2, th + pad_y * 2
+    x0 = max(2, min(img.shape[1] - bw - 2, cx - bw // 2))
+    y0 = max(36, min(img.shape[0] - bh - 24, cy - bh // 2))
+    cv2.rectangle(img, (x0, y0), (x0 + bw, y0 + bh), (18, 22, 28), -1)
+    cv2.rectangle(img, (x0, y0), (x0 + bw, y0 + bh), color, 1)
+    cv2.putText(img, text, (x0 + pad_x, y0 + bh - pad_y - 1), font, scale_f, color, 1, cv2.LINE_AA)
+
+
+def _draw_diamond(
+    img: np.ndarray,
+    cx: int,
+    cy: int,
+    r: int,
+    color: tuple[int, int, int],
+    thickness: int = 2,
+) -> None:
+    pts = np.array([[cx, cy - r], [cx + r, cy], [cx, cy + r], [cx - r, cy]], dtype=np.int32)
+    cv2.polylines(img, [pts], isClosed=True, color=color, thickness=thickness, lineType=cv2.LINE_AA)
+    cv2.circle(img, (cx, cy), 2, color, -1)
+
+
 def _draw_dashboard(
     frame_gray: np.ndarray,
     K: np.ndarray,
@@ -58,55 +118,117 @@ def _draw_dashboard(
     srv_pred,
     onboard_trail: deque[tuple[float, float]],
     srv_trail: deque[tuple[float, float]],
+    dist: Optional[np.ndarray] = None,
+    onboard_z: float = 0.0,
 ) -> np.ndarray:
     """Render 900x480 live dashboard: offloaded frame (left) + 2D radar & telemetry (right)."""
     scale = 3
     img_bgr = cv2.cvtColor(frame_gray, cv2.COLOR_GRAY2BGR)
     vis = cv2.resize(img_bgr, (160 * scale, 160 * scale), interpolation=cv2.INTER_NEAREST)
+    srv_col = (80, 240, 100)   # green BGR
+    onl_col = (20, 175, 245)   # amber BGR
+    h_in, w_in = int(frame_gray.shape[0]), int(frame_gray.shape[1])
 
-    if srv_pred.detected and srv_pred.raw_head_mm is not None:
-        pt = _project_pt(K, (srv_pred.x, srv_pred.y, srv_pred.z))
-        if pt is not None:
-            cv2.circle(vis, (pt[0] * scale, pt[1] * scale), 8, (0, 255, 100), 2)
-            cv2.circle(vis, (pt[0] * scale, pt[1] * scale), 2, (0, 255, 100), -1)
+    # Subtle GAP8 160x96 crop line
+    if h_in > 96:
+        y_crop = 96 * scale
+        _draw_dashed_line(vis, (0, y_crop), (vis.shape[1] - 1, y_crop), (160, 170, 185), thickness=1)
+        cv2.putText(vis, "GAP8 160x96", (6, y_crop - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (200, 210, 225), 1, cv2.LINE_AA)
+
+    markers = compute_frame_markers(
+        K,
+        dist,
+        onboard_xy,
+        float(onboard_z),
+        bool(srv_pred.detected),
+        (float(srv_pred.x), float(srv_pred.y), float(srv_pred.z)),
+        width=w_in,
+        height=h_in,
+    )
+    srv_m = markers["srv"]
+    onl_m = markers["online"]
+    sx_px = int(round(srv_m["u"] * scale)) if srv_m is not None else 0
+    sy_px = int(round(srv_m["v"] * scale)) if srv_m is not None else 0
+    ox_px = int(round(onl_m["u"] * scale)) if onl_m is not None else 0
+    oy_px = int(round(onl_m["v"] * scale)) if onl_m is not None else 0
+
+    if srv_m is not None and onl_m is not None and srv_m["in_frame"] and onl_m["in_frame"]:
+        _draw_dashed_line(vis, (ox_px, oy_px), (sx_px, sy_px), (220, 225, 235), thickness=1, dash=4, gap=4)
+
+    onl_pill_cy: Optional[int] = None
+    if onl_m is not None:
+        if onl_m["in_frame"]:
+            if onl_m["bearing_only"]:
+                _draw_dashed_line(vis, (ox_px, 35), (ox_px, min(96, h_in) * scale), onl_col, thickness=1, dash=5, gap=4)
+            _draw_diamond(vis, ox_px, oy_px, 9, onl_col, thickness=2)
+            onl_pill_cy = oy_px - 20 if oy_px > 60 else oy_px + 22
+            _draw_pill_cv(vis, f"ONLINE {onboard_xy[0]:.2f}m", ox_px, onl_pill_cy, onl_col)
+        else:
+            cx_c = max(48, min(vis.shape[1] - 48, ox_px))
+            cy_c = max(48, min(vis.shape[0] - 32, oy_px))
+            lbl = f"< ONLINE {onboard_xy[0]:.2f}m" if ox_px < 0 else f"ONLINE {onboard_xy[0]:.2f}m >"
+            _draw_pill_cv(vis, lbl, cx_c, cy_c, onl_col)
+            onl_pill_cy = cy_c
+
+    if srv_m is not None:
+        if srv_m["in_frame"]:
+            cv2.circle(vis, (sx_px, sy_px), 10, srv_col, 2, cv2.LINE_AA)
+            cv2.line(vis, (sx_px - 15, sy_px), (sx_px - 6, sy_px), srv_col, 2, cv2.LINE_AA)
+            cv2.line(vis, (sx_px + 6, sy_px), (sx_px + 15, sy_px), srv_col, 2, cv2.LINE_AA)
+            cv2.line(vis, (sx_px, sy_px - 15), (sx_px, sy_px - 6), srv_col, 2, cv2.LINE_AA)
+            cv2.line(vis, (sx_px, sy_px + 6), (sx_px, sy_px + 15), srv_col, 2, cv2.LINE_AA)
+            cv2.circle(vis, (sx_px, sy_px), 2, srv_col, -1)
+            srv_pill_cy = sy_px + 22 if sy_px < vis.shape[0] - 54 else sy_px - 22
+            if onl_pill_cy is not None and abs(srv_pill_cy - onl_pill_cy) < 22 and abs(sx_px - ox_px) < 120:
+                srv_pill_cy = onl_pill_cy + 24 if onl_pill_cy + 24 <= vis.shape[0] - 34 else max(48, onl_pill_cy - 24)
+            _draw_pill_cv(vis, f"SERVER {srv_pred.x:.2f}m", sx_px, srv_pill_cy, srv_col)
+        else:
+            cx_c = max(48, min(vis.shape[1] - 48, sx_px))
+            cy_c = max(48, min(vis.shape[0] - 32, sy_px))
+            lbl = f"< SERVER {srv_pred.x:.2f}m" if sx_px < 0 else f"SERVER {srv_pred.x:.2f}m >"
+            _draw_pill_cv(vis, lbl, cx_c, cy_c, srv_col)
 
     cv2.rectangle(vis, (0, 0), (480, 34), (20, 24, 32), -1)
     status_txt = f"OFFLOADED #{frame_count} (id={frame_id}) | NPU {infer_ms:.1f}ms | {offload_hz:.1f} Hz"
     cv2.putText(vis, status_txt, (10, 23), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (240, 245, 255), 1, cv2.LINE_AA)
+    cv2.rectangle(vis, (0, 458), (480, 480), (18, 22, 28), -1)
+    cv2.putText(vis, "Green: Server (NPU)  |  Amber: Online (GAP8)", (10, 473), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (220, 228, 240), 1, cv2.LINE_AA)
 
     panel = np.full((480, 420, 3), (18, 22, 28), dtype=np.uint8)
     cv2.putText(panel, "STnet Offload Server (Intel NPU)", (16, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (255, 255, 255), 2, cv2.LINE_AA)
 
-    det_color = (60, 230, 120) if srv_pred.detected else (70, 90, 240)
+    det_color = srv_col if srv_pred.detected else (70, 90, 240)
     det_label = "SERVER: DETECTED" if srv_pred.detected else "SERVER: MISSED (GAP8 fallback)"
     cv2.putText(panel, det_label, (16, 58), cv2.FONT_HERSHEY_SIMPLEX, 0.52, det_color, 1, cv2.LINE_AA)
 
     cv2.putText(
         panel,
-        f"GAP8 STnet (x,y): ({onboard_xy[0]:+.2f}, {onboard_xy[1]:+.2f}) m",
+        f"Online GAP8 (x,y): ({onboard_xy[0]:+.2f}, {onboard_xy[1]:+.2f}) m",
         (16, 86),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.50,
-        (235, 200, 60),
+        0.48,
+        onl_col,
         1,
         cv2.LINE_AA,
     )
     if srv_pred.detected:
-        srv_txt = f"NPU Server (x,y): ({srv_pred.x:+.2f}, {srv_pred.y:+.2f}) m"
+        srv_txt = f"Server NPU  (x,y): ({srv_pred.x:+.2f}, {srv_pred.y:+.2f}) m"
     else:
-        srv_txt = "NPU Server (x,y): (  -- ,   -- ) m"
-    cv2.putText(panel, srv_txt, (16, 110), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (80, 240, 130), 1, cv2.LINE_AA)
+        srv_txt = "Server NPU  (x,y): (  -- ,   -- ) m"
+    cv2.putText(panel, srv_txt, (16, 110), cv2.FONT_HERSHEY_SIMPLEX, 0.48, srv_col, 1, cv2.LINE_AA)
 
     rx0, ry0, rw, rh = 20, 132, 380, 320
     cv2.rectangle(panel, (rx0, ry0), (rx0 + rw, ry0 + rh), (32, 38, 48), -1)
     cv2.rectangle(panel, (rx0, ry0), (rx0 + rw, ry0 + rh), (70, 80, 95), 1)
 
-    def to_radar(x_m: float, y_m: float) -> Optional[tuple[int, int]]:
+    def to_radar_unclamped(x_m: float, y_m: float) -> tuple[int, int]:
         px = int(round(rx0 + rw * 0.5 - (y_m / 2.0) * (rw * 0.45)))
         py = int(round(ry0 + rh - 18 - (x_m / 4.5) * (rh - 36)))
-        if rx0 <= px <= rx0 + rw and ry0 <= py <= ry0 + rh:
-            return px, py
-        return None
+        return px, py
+
+    def to_radar(x_m: float, y_m: float) -> tuple[int, int]:
+        px, py = to_radar_unclamped(x_m, y_m)
+        return max(rx0 + 4, min(rx0 + rw - 4, px)), max(ry0 + 4, min(ry0 + rh - 18, py))
 
     drone_px = (rx0 + rw // 2, ry0 + rh - 18)
     for r_m in (1.0, 2.0, 3.0, 4.0):
@@ -114,19 +236,41 @@ def _draw_dashboard(
         cv2.line(panel, (rx0, ry_line), (rx0 + rw, ry_line), (45, 52, 65), 1)
         cv2.putText(panel, f"{r_m:.0f}m", (rx0 + 6, ry_line - 3), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (120, 130, 145), 1)
 
+    # +/-43.5 deg (87 deg HFOV) cone lines
+    fov_tan = math.tan(math.radians(43.5))
+    for sgn in (-1.0, 1.0):
+        x_hit = min(4.5, 2.0 / fov_tan)
+        y_hit = sgn * x_hit * fov_tan
+        _draw_dashed_line(panel, drone_px, to_radar(x_hit, y_hit), (120, 150, 180), thickness=1, dash=4, gap=4)
+
+    cv2.putText(panel, "+y L", (rx0 + 6, ry0 + 14), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (140, 150, 165), 1)
+    cv2.putText(panel, "-y R", (rx0 + rw - 38, ry0 + 14), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (140, 150, 165), 1)
+
     cv2.circle(panel, drone_px, 6, (255, 255, 255), -1)
     cv2.putText(panel, "Drone", (drone_px[0] + 8, drone_px[1] + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (200, 200, 210), 1)
 
     for ox, oy in onboard_trail:
-        p = to_radar(ox, oy)
-        if p is not None:
-            cv2.circle(panel, p, 3, (235, 200, 60), -1)
+        if math.isfinite(ox) and math.isfinite(oy):
+            cv2.circle(panel, to_radar(ox, oy), 2, onl_col, -1)
     for sx, sy in srv_trail:
-        p = to_radar(sx, sy)
-        if p is not None:
-            cv2.circle(panel, p, 4, (80, 240, 130), -1)
+        if math.isfinite(sx) and math.isfinite(sy):
+            cv2.circle(panel, to_radar(sx, sy), 3, srv_col, -1)
 
-    cv2.putText(panel, "Press 'q' or ESC to quit", (16, 470), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (140, 150, 165), 1)
+    has_onl = math.isfinite(onboard_xy[0]) and math.isfinite(onboard_xy[1])
+    has_srv = bool(srv_pred.detected) and math.isfinite(srv_pred.x) and math.isfinite(srv_pred.y)
+    o_pt = to_radar(onboard_xy[0], onboard_xy[1]) if has_onl else None
+    s_pt = to_radar(srv_pred.x, srv_pred.y) if has_srv else None
+    if o_pt is not None and s_pt is not None:
+        _draw_dashed_line(panel, o_pt, s_pt, (220, 225, 235), thickness=1, dash=3, gap=3)
+    if o_pt is not None:
+        _draw_diamond(panel, o_pt[0], o_pt[1], 7, onl_col, thickness=2)
+        cv2.putText(panel, "ONL", (max(rx0 + 4, o_pt[0] - 32), o_pt[1] + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.38, onl_col, 1, cv2.LINE_AA)
+    if s_pt is not None:
+        cv2.circle(panel, s_pt, 7, srv_col, 2, cv2.LINE_AA)
+        cv2.circle(panel, s_pt, 2, srv_col, -1)
+        cv2.putText(panel, "SRV", (min(rx0 + rw - 30, s_pt[0] + 9), s_pt[1] + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.38, srv_col, 1, cv2.LINE_AA)
+
+    cv2.putText(panel, "ONL: Online GAP8 | SRV: Server NPU | 'q' quit", (16, 470), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (140, 150, 165), 1)
     return np.hstack([vis, panel])
 
 
@@ -271,6 +415,8 @@ def main() -> None:
                     pred,
                     onboard_trail,
                     srv_trail,
+                    dist=dist,
+                    onboard_z=float(metadata.inference.z),
                 )
                 cv2.imshow("STnet Offload Server Dashboard (NPU)", dash)
                 key = cv2.waitKey(1) & 0xFF

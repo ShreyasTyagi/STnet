@@ -14,7 +14,7 @@ from torchvision.models import resnet18
 from offload.models.base import PosePrediction
 
 
-class ResNet18Frontnet(nn.Module):
+class ResNet18PoseNet(nn.Module):
     """1-channel Himax grayscale -> (x, y, z, sin_phi, cos_phi) regressor."""
 
     def __init__(self, pretrained: bool = False) -> None:
@@ -45,7 +45,7 @@ class ResNet18Frontnet(nn.Module):
 
 
 class ResNet18Runner:
-    """Offline inference wrapper for ResNet18Frontnet checkpoints."""
+    """Offline inference wrapper for ResNet18PoseNet checkpoints."""
 
     def __init__(
         self,
@@ -64,7 +64,7 @@ class ResNet18Runner:
         self.device = torch.device(device)
         self.name = f"resnet18:{self.model_path.name}"
         ckpt = torch.load(str(self.model_path), map_location=self.device, weights_only=False)
-        self.model = ResNet18Frontnet(pretrained=False).to(self.device)
+        self.model = ResNet18PoseNet(pretrained=False).to(self.device)
         state = ckpt["model_state_dict"] if isinstance(ckpt, dict) and "model_state_dict" in ckpt else ckpt
         self.model.load_state_dict(state)
         self.model.eval()

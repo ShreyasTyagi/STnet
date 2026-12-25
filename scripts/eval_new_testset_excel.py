@@ -156,7 +156,7 @@ def main() -> None:
         im = cv2.imread(str(sdir / "frames_raw" / f"{seq:05d}.png"), cv2.IMREAD_GRAYSCALE)
         frames_u8[i] = crop_top_96(im) if im.shape[0] > 96 else im
 
-    # 1. Stock PULP-Frontnet (on-drone logged)
+    # 1. Stock Onboard Baseline (on-drone logged)
     stock_x = m["gap8_raw_x"].to_numpy(dtype=np.float64)
     stock_y = m["gap8_raw_y"].to_numpy(dtype=np.float64)
     r_stock = eval_onboard_kf(ts_s, stock_x, stock_y, ref_x, ref_y)
@@ -189,7 +189,7 @@ def main() -> None:
         ("Server Model (NPU Always Offload)", r_server, "YOLOv8s-pose + MeTRAbs on Intel NPU"),
         ("STnet Quantized (Selective Offload)", r_q_sel, "stnet_gap8 INT8 DORY + stnet_weights.h policy + kalman2"),
         ("STnet Quantized (No Offload)", r_q_no_off, "stnet_gap8 INT8 DORY onboard only (0 offloads)"),
-        ("Stock PULP-Frontnet (Onboard only)", r_stock, "Onboard GAP8 logged (0 offloads)"),
+        ("Stock Onboard Baseline (Onboard only)", r_stock, "Onboard GAP8 logged (0 offloads)"),
     ]
 
     # Write clean Excel workbook

@@ -67,7 +67,7 @@ class DoubleDQNAgent:
 
     def __init__(
         self,
-        state_dim: int = 8,
+        state_dim: int = 9,
         n_actions: int = 2,
         lr: float = 1e-3,
         gamma: float = 0.90,

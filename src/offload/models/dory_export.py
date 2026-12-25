@@ -1,4 +1,4 @@
-"""Pure-Python DORY C/.hex exporter and bit-exact integer emulator for 160x32 GAP8 Frontnet."""
+"""Pure-Python DORY C/.hex exporter and bit-exact integer emulator for 160x32 GAP8 STnet."""
 
 from __future__ import annotations
 
@@ -7,18 +7,19 @@ import math
 from pathlib import Path
 import re
 import shutil
+import tempfile
 from typing import Any
 
 import numpy as np
 import torch
 
 from offload.geometry import wrap_angle_rad
-from offload.models.gap8_frontnet import Gap8Frontnet, decode_frontnet_outputs
+from offload.models.stnet_backbone import STnetBackbone, decode_pose_outputs
 
 
 DEFAULT_DORY_TEMPLATE_DIR = (
     Path(__file__).resolve().parents[3]
-    / "vendor/nanocockpit/src/gap/examples/pulp-frontnet/app/networks/frontnet-160x32-bgaug"
+    / "firmware/gap8_streamer/networks/stnet_gap8"
 )
 FLASH_WEIGHTS_SIZE_160X32 = 311088
 
@@ -59,7 +60,7 @@ def parse_network_c_metadata(network_c_path: str | Path) -> tuple[np.ndarray, st
             vals.append(float(cleaned))
     if len(vals) != 4:
         raise ValueError(f"Expected 4 entries in network_out_eps, got {len(vals)}")
-    head_mode = "unorm" if "GAP8_FRONTNET_HEAD_UNORM" in text else "direct"
+    head_mode = "unorm" if "GAP8_STNET_HEAD_UNORM" in text else "direct"
     return np.asarray(vals, dtype=np.float64), head_mode
 
 
@@ -400,12 +401,12 @@ def evaluate_dory_hex_dataset(
     }
 
 
-def quantize_frontnet_to_dory_160x32(
-    model: Gap8Frontnet,
+def quantize_backbone_to_dory_160x32(
+    model: STnetBackbone,
     act_alphas: dict[str, float],
     out_shift: int = 24,
 ) -> dict[str, Any]:
-    """Quantize a Gap8Frontnet(160x32) model into exact DORY .hex buffers + network_out_eps."""
+    """Quantize a STnetBackbone(160x32) model into exact DORY .hex buffers + network_out_eps."""
     if (model.h, model.w, model.c, model.layer3_stride, model.out_dim) != (96, 160, 32, (2, 2), 4):
         raise ValueError(
             "Pure-Python DORY exporter supports 160x32 4-output models (h=96, w=160, c=32, stride=(2,2)); "
@@ -500,7 +501,7 @@ def _patch_network_c(network_c_path: Path, network_out_eps: np.ndarray, head_mod
 
     if head_mode == "unorm":
         dequant_block = (
-            "#define GAP8_FRONTNET_HEAD_UNORM 1\n"
+            "#define GAP8_STNET_HEAD_UNORM 1\n"
             "void network_dequantize_output(const NETWORK_OUTPUT_TYPE *l2_output, float *l2_output_f32) {\n"
             "  for (int i = 0; i < NETWORK_OUTPUT_COUNT; i++) {\n"
             "    l2_output_f32[i] = l2_output[i] * network_out_eps[i];\n"
@@ -517,8 +518,8 @@ def _patch_network_c(network_c_path: Path, network_out_eps: np.ndarray, head_mod
             "}"
         )
 
-    # Strip any prior #define GAP8_FRONTNET_HEAD_UNORM before replacing function
-    text = re.sub(r"#define GAP8_FRONTNET_HEAD_UNORM[^\n]*\n", "", text)
+    # Strip any prior #define GAP8_STNET_HEAD_UNORM before replacing function
+    text = re.sub(r"#define GAP8_STNET_HEAD_UNORM[^\n]*\n", "", text)
     text, n_deq = re.subn(
         r"void network_dequantize_output\([^)]*\)\s*\{(?:[^{}]|\{[^{}]*\})*\}",
         dequant_block,
@@ -569,7 +570,7 @@ def _patch_network_h(
 
 
 def export_gap8_dory_160x32(
-    model: Gap8Frontnet,
+    model: STnetBackbone,
     act_alphas: dict[str, float],
     out_dir: str | Path,
     golden_input_u8: np.ndarray | None = None,
@@ -582,32 +583,43 @@ def export_gap8_dory_160x32(
         raise FileNotFoundError(f"DORY template network not found: {tmpl}")
 
     dest = Path(out_dir)
-    if dest.resolve() == tmpl.resolve():
-        raise ValueError("Refusing to overwrite the read-only vendor template directory")
+    quant = quantize_backbone_to_dory_160x32(model, act_alphas, out_shift=out_shift)
 
-    quant = quantize_frontnet_to_dory_160x32(model, act_alphas, out_shift=out_shift)
+    in_place = dest.resolve() == tmpl.resolve()
+    with tempfile.TemporaryDirectory() as tmp_str:
+        src_tmpl = tmpl
+        if in_place:
+            staged = Path(tmp_str) / "template"
+            for sub in ("inc", "src", "example"):
+                if (tmpl / sub).exists():
+                    shutil.copytree(tmpl / sub, staged / sub)
+            shutil.copy2(tmpl / "network.mk", staged / "network.mk")
+            if (tmpl / "hex/inputs.hex").exists():
+                (staged / "hex").mkdir(parents=True, exist_ok=True)
+                shutil.copy2(tmpl / "hex/inputs.hex", staged / "hex/inputs.hex")
+            src_tmpl = staged
 
-    if dest.exists():
-        shutil.rmtree(dest)
-    dest.mkdir(parents=True, exist_ok=True)
+        if dest.exists():
+            shutil.rmtree(dest)
+        dest.mkdir(parents=True, exist_ok=True)
 
-    for sub in ("inc", "src", "example"):
-        if (tmpl / sub).exists():
-            shutil.copytree(tmpl / sub, dest / sub)
-    shutil.copy2(tmpl / "network.mk", dest / "network.mk")
+        for sub in ("inc", "src", "example"):
+            if (src_tmpl / sub).exists():
+                shutil.copytree(src_tmpl / sub, dest / sub)
+        shutil.copy2(src_tmpl / "network.mk", dest / "network.mk")
 
-    hex_dest = dest / "hex"
-    hex_dest.mkdir(parents=True, exist_ok=True)
-    for fname, blob in quant["hex_blobs"].items():
-        (hex_dest / fname).write_bytes(blob)
+        hex_dest = dest / "hex"
+        hex_dest.mkdir(parents=True, exist_ok=True)
+        for fname, blob in quant["hex_blobs"].items():
+            (hex_dest / fname).write_bytes(blob)
 
-    if golden_input_u8 is not None:
-        arr = np.asarray(golden_input_u8, dtype=np.uint8)
-        if arr.shape != (96, 160):
-            raise ValueError(f"golden_input_u8 must have shape (96, 160), got {arr.shape}")
-        (hex_dest / "inputs.hex").write_bytes(np.ascontiguousarray(arr).tobytes())
-    else:
-        shutil.copy2(tmpl / "hex/inputs.hex", hex_dest / "inputs.hex")
+        if golden_input_u8 is not None:
+            arr = np.asarray(golden_input_u8, dtype=np.uint8)
+            if arr.shape != (96, 160):
+                raise ValueError(f"golden_input_u8 must have shape (96, 160), got {arr.shape}")
+            (hex_dest / "inputs.hex").write_bytes(np.ascontiguousarray(arr).tobytes())
+        else:
+            shutil.copy2(src_tmpl / "hex/inputs.hex", hex_dest / "inputs.hex")
 
     _patch_network_c(dest / "src/network.c", quant["network_out_eps"], model.head_mode)
 
@@ -631,7 +643,7 @@ def export_gap8_dory_160x32(
     finally:
         model.train(was_training)
 
-    fx, fy, fz, fphi = decode_frontnet_outputs(fp32_raw, head_mode=model.head_mode)
+    fx, fy, fz, fphi = decode_pose_outputs(fp32_raw, head_mode=model.head_mode)
     fp32_pose = (float(fx), float(fy), float(fz), wrap_angle_rad(float(fphi)))
     dory_pose = tuple(float(v) for v in emu["decoded_pose"])
     dory_pose_wrapped = (dory_pose[0], dory_pose[1], dory_pose[2], wrap_angle_rad(dory_pose[3]))

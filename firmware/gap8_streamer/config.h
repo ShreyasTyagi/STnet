@@ -1,6 +1,5 @@
 /*
- * config.h — Hardware Auto-Exposure enabled GAP8 streamer configuration
- * Overlay of vendor/nanocockpit/src/gap/examples/pulp-frontnet/config.h
+ * config.h — Hardware Auto-Exposure enabled GAP8 STnet streamer configuration
  */
 
 #ifndef __CONFIG_H__

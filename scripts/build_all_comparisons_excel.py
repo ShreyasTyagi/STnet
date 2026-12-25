@@ -89,8 +89,8 @@ def main() -> None:
             ws4.append([key, r["lam"], round(r["mae_xy"], 4), round(100 * r["offload_rate"], 2), round(r["mean_reward"], 4)])
     _style_sheet(ws4)
 
-    # 5. PULP-Frontnet Datasets (Task 1 & Task 2)
-    ws5 = wb.create_sheet("5. PULP-Frontnet Datasets")
+    # 5. IDSIA Baseline Datasets (Task 1 & Task 2)
+    ws5 = wb.create_sheet("5. IDSIA Baseline Datasets")
     ws5.append(["Dataset", "Model", "Frames", "RMSE_xy (m)", "RMSE_x (m)", "RMSE_y (m)", "MAE_xy (m)", "Notes"])
     pe = json.loads(Path("results/pulp_eval_summary.json").read_text())
     for mname, m in pe["task2_strangers_test"].items():

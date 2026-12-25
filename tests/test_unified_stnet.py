@@ -1,4 +1,4 @@
-"""Tests for UnifiedFrontnetSTNet (single-NN dual-input Frontnet + RL offload head)."""
+"""Tests for UnifiedSTNet (single-NN dual-input STnet + RL offload head)."""
 
 from __future__ import annotations
 
@@ -7,12 +7,12 @@ from pathlib import Path
 import pytest
 import torch
 
-from offload.models.stnet import UNIFIED_ARCHS, UnifiedFrontnetSTNet
+from offload.models.stnet import UNIFIED_ARCHS, UnifiedSTNet
 
 
 @pytest.mark.parametrize("arch", UNIFIED_ARCHS)
 def test_unified_stnet_forward_and_grad(arch: str, tmp_path: Path) -> None:
-    model = UnifiedFrontnetSTNet(arch=arch)
+    model = UnifiedSTNet(arch=arch)
     frame = torch.randint(0, 255, (2, 1, 96, 160), dtype=torch.float32)
     prior7 = torch.randn(2, 7, dtype=torch.float32)
 
@@ -24,7 +24,7 @@ def test_unified_stnet_forward_and_grad(arch: str, tmp_path: Path) -> None:
 
     loss = q_vals.sum() + x.sum() + y.sum()
     loss.backward()
-    assert model.frontnet.conv.weight.grad is not None
+    assert model.backbone.conv.weight.grad is not None
     assert model.policy_head[0].weight.grad is not None
 
     model.eval()
@@ -37,7 +37,7 @@ def test_unified_stnet_forward_and_grad(arch: str, tmp_path: Path) -> None:
 
     ckpt = tmp_path / f"{arch}.pt"
     model.save(ckpt)
-    loaded = UnifiedFrontnetSTNet.load(ckpt)
+    loaded = UnifiedSTNet.load(ckpt)
     with torch.no_grad():
         lx, ly, lact = loaded(frame, prior7)
     assert torch.allclose(x_inf, lx, atol=1e-5)

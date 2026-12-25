@@ -29,8 +29,10 @@ def evaluate_policy(env: OffloadEnv, policy_fn: Callable[[np.ndarray], int]) -> 
             errs.append(info["err"])
             offs.append(float(info["offloaded"]))
             rewards.append(r)
+    errs_arr = np.asarray(errs, dtype=np.float64)
     return {
-        "mae_xy": float(np.mean(errs)),
+        "mae_xy": float(np.mean(errs_arr)),
+        "rmse_xy": float(np.sqrt(np.mean(errs_arr ** 2))),
         "offload_rate": float(np.mean(offs)),
         "mean_reward": float(np.mean(rewards)),
     }

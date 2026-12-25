@@ -291,7 +291,7 @@ def write_excel(
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--dataset", default="data/pulp_frontnet/160x96StrangersTestset.pickle")
+    ap.add_argument("--dataset", default="data/idsia_mocap/160x96StrangersTestset.pickle")
     ap.add_argument("--server-cache", default="results/strangers_testset_server_preds.npz")
     ap.add_argument("--wifi-session", default="data/ae1_session/test set")
     ap.add_argument("--timing-csv", default="results/timing_firmware_20261221_163308/timing_summary_clean.csv")
@@ -306,7 +306,7 @@ def main() -> None:
     clips = split_subclips(t_idx)
     print(f"Loaded {args.dataset}: {n} frames across {len(clips)} contiguous sub-clips", flush=True)
 
-    # 1. Stock PULP-Frontnet (INT8 DORY)
+    # 1. Stock Onboard Baseline (INT8 DORY)
     stock_x, stock_y = run_dory_xy_batch(DEFAULT_DORY_TEMPLATE_DIR, imgs)
 
     # 2. Deployed STnet Quantized (stnet_gap8 INT8 DORY + stnet_weights.h)
@@ -361,7 +361,7 @@ def main() -> None:
         ("Server Model (NPU Always Offload)", r_server_kf, "MeTRAbs NPU (native 160x96) + Kalman 2 rewind & Wi-Fi delay"),
         ("STnet Quantized (Selective Offload)", r_stnet_sel, "stnet_gap8 INT8 DORY + stnet_weights.h policy + Kalman 2"),
         ("STnet Quantized (No Offload)", r_stnet_no, "stnet_gap8 INT8 DORY + Kalman 2 (0% offload)"),
-        ("Stock PULP-Frontnet (Onboard only)", r_stock_kf, "Stock INT8 DORY + Kalman 2 (0% offload)"),
+        ("Stock Onboard Baseline (Onboard only)", r_stock_kf, "Stock INT8 DORY + Kalman 2 (0% offload)"),
     ]
 
     # Table 2: Raw Per-Frame (No Kalman Filter) vs Raw MoCap GT
@@ -378,7 +378,7 @@ def main() -> None:
     raw_rows = [
         ("Server Model (MeTRAbs NPU, raw)", r_srv_raw, "Detected frames only, native 160x96 center-crop K"),
         ("STnet Quantized (No Offload, raw)", r_stnet_raw, "stnet_gap8 INT8 DORY raw output"),
-        ("Stock PULP-Frontnet (Onboard, raw)", r_stock_raw, "Stock INT8 DORY raw output"),
+        ("Stock Onboard Baseline (Onboard, raw)", r_stock_raw, "Stock INT8 DORY raw output"),
     ]
 
     print("\n=== Table 1: Deployed Pipeline with Kalman 2 vs Raw MoCap GT ===", flush=True)

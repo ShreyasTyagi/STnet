@@ -12,11 +12,13 @@
 
 #include "config.h"
 #include "debug.h"
+#include "time.h"
 #include "trace.h"
 
 #include <pmsis.h>
 
 #include <stdint.h>
+#include <string.h>
 
 #ifdef CPX_SPI_VERBOSE
     #define SPI_VERBOSE_PRINT(...) CO_PRINT(__VA_ARGS__)
@@ -156,14 +158,8 @@ static void spi_init(cpx_spi_t *cpx_spi) {
     }
 }
 
-static void nina_rtt_callback(void *arg) {
-    cpx_spi_t *cpx_spi = (cpx_spi_t *)arg;
-    co_event_group_set(&cpx_spi->events, CPX_SPI_EVENT_NINA_RTT);
-}
-
-static pi_task_t *nina_rtt_event_init(cpx_spi_t *cpx_spi) {
-    return pi_task_callback(&cpx_spi->nina_rtt_task, nina_rtt_callback, (void *)cpx_spi);
-}
+static pi_gpio_callback_t nina_rtt_gpio_cb;
+static PI_FC_L1 volatile bool nina_rtt_task_queued = false;
 
 static void gap8_rtt_set(cpx_spi_t *cpx_spi, bool value) {
     pi_gpio_pin_write(&cpx_spi->gpio, GPIO_GAP8_RTT, value);
@@ -173,6 +169,25 @@ static bool nina_rtt_get(cpx_spi_t *cpx_spi) {
     uint32_t value;
     pi_gpio_pin_read(&cpx_spi->gpio, GPIO_NINA_RTT, &value);
     return (bool)value;
+}
+
+static void nina_rtt_callback(void *arg) {
+    cpx_spi_t *cpx_spi = (cpx_spi_t *)arg;
+    int irq = disable_irq();
+    nina_rtt_task_queued = false;
+    bool high = nina_rtt_get(cpx_spi);
+    restore_irq(irq);
+    if (high) {
+        co_event_group_set(&cpx_spi->events, CPX_SPI_EVENT_NINA_RTT);
+    }
+}
+
+static void nina_rtt_isr(void *arg) {
+    cpx_spi_t *cpx_spi = (cpx_spi_t *)arg;
+    if (!nina_rtt_task_queued) {
+        nina_rtt_task_queued = true;
+        pi_task_push(pi_task_callback(&cpx_spi->nina_rtt_task, nina_rtt_callback, (void *)cpx_spi));
+    }
 }
 
 static void rtt_pins_init(cpx_spi_t *cpx_spi) {
@@ -189,13 +204,21 @@ static void rtt_pins_init(cpx_spi_t *cpx_spi) {
     // NINA READY-TO-TRANSMIT
     pi_gpio_pin_configure(&cpx_spi->gpio, GPIO_NINA_RTT, PI_GPIO_INPUT);
 
-    // Ensure the callback is called immediately if RTT is already set
-    if (nina_rtt_get(cpx_spi) == true) {
-        nina_rtt_callback(cpx_spi);
-    }
+    nina_rtt_task_queued = false;
+    memset(&nina_rtt_gpio_cb, 0, sizeof(nina_rtt_gpio_cb));
+    pi_gpio_callback_init(
+        &nina_rtt_gpio_cb,
+        (1U << (GPIO_NINA_RTT & PI_GPIO_NUM_MASK)),
+        nina_rtt_isr,
+        (void *)cpx_spi
+    );
+    pi_gpio_callback_add(&cpx_spi->gpio, &nina_rtt_gpio_cb);
+    pi_gpio_pin_notif_configure(&cpx_spi->gpio, GPIO_NINA_RTT, PI_GPIO_NOTIF_RISE);
 
-    // Setup a callback on NINA RTT rising edge
-    pi_gpio_pin_task_add(&cpx_spi->gpio, GPIO_NINA_RTT, nina_rtt_event_init(cpx_spi), PI_GPIO_NOTIF_RISE);
+    // Ensure the event is set immediately if RTT is already HIGH
+    if (nina_rtt_get(cpx_spi) == true) {
+        co_event_group_set(&cpx_spi->events, CPX_SPI_EVENT_NINA_RTT);
+    }
 }
 
 void cpx_spi_init(cpx_spi_t *cpx_spi) {
@@ -248,6 +271,7 @@ CO_FN_BEGIN(cpx_spi_task, cpx_spi_t *, cpx_spi)
     static co_event_mask_t events;
     static cpx_spi_send_req_t *send_req;
     static cpx_spi_receive_req_t *receive_req;
+    static uint32_t rtt_low_start_us;
     
     while (true) {
         // 1) Wait until someone wants to transmit data
@@ -265,13 +289,9 @@ CO_FN_BEGIN(cpx_spi_task, cpx_spi_t *, cpx_spi)
             gap8_rtt_set(cpx_spi, true);
         }
 
-        // Level-check NINA RTT with IRQs disabled so an already-HIGH pin can never deadlock
-        {
-            int irq = disable_irq();
-            if (nina_rtt_get(cpx_spi)) {
-                co_event_group_set(&cpx_spi->events, CPX_SPI_EVENT_NINA_RTT);
-            }
-            restore_irq(irq);
+        // Level-check NINA RTT so an already-HIGH pin can never deadlock
+        if (nina_rtt_get(cpx_spi)) {
+            co_event_group_set(&cpx_spi->events, CPX_SPI_EVENT_NINA_RTT);
         }
 
         // 4) Ensure that NINA is ready to receive, in case we woke up due to CPX_SPI_EVENT_SEND at 1)
@@ -296,13 +316,8 @@ CO_FN_BEGIN(cpx_spi_task, cpx_spi_t *, cpx_spi)
         // 7) Disable GAP8 RTT while the transfer is still ongoing to prevent race conditions
         gap8_rtt_set(cpx_spi, false);
 
-        // 8) Re-arm the NINA RTT event atomically while the transfer is still ongoing
-        {
-            int irq = disable_irq();
-            co_event_group_clear(&cpx_spi->events, CPX_SPI_EVENT_NINA_RTT);
-            nina_rtt_event_init(cpx_spi);
-            restore_irq(irq);
-        }
+        // 8) Clear NINA RTT event while the transfer is still ongoing
+        co_event_group_clear(&cpx_spi->events, CPX_SPI_EVENT_NINA_RTT);
 
 #ifndef CPX_SPI_BIDIRECTIONAL
         // Any received packet will be corrupted if bidirectional communication is disabled,
@@ -323,6 +338,12 @@ CO_FN_BEGIN(cpx_spi_task, cpx_spi_t *, cpx_spi)
             cpx_spi, send_req, receive_req, co_event_init(&cpx_spi->spi_done)
         );
         CO_WAIT(&cpx_spi->spi_done);
+
+        // Wait briefly for NINA post_trans_cb to pull GPIO_NINA_RTT LOW so Step 3 never sees stale HIGH
+        rtt_low_start_us = time_get_us();
+        while (nina_rtt_get(cpx_spi) && (uint32_t)(time_get_us() - rtt_low_start_us) < 2000U) {
+            CO_YIELD();
+        }
 
         trace_set(TRACE_CPX_SPI_TRANSFER, false);
 

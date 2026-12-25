@@ -431,11 +431,11 @@ def main() -> None:
 
     model = STnet.load(args.model_path)
     model.eval()
-    act_alphas, golden_u8 = _calibrate_from_session_or_synthetic(model.frontnet, args.calib_session)
+    act_alphas, golden_u8 = _calibrate_from_session_or_synthetic(model.backbone, args.calib_session)
 
     out_dir = Path(args.out_dir)
     summary = export_gap8_dory_160x32(
-        model=model.frontnet,
+        model=model.backbone,
         act_alphas=act_alphas,
         out_dir=out_dir,
         golden_input_u8=golden_u8,

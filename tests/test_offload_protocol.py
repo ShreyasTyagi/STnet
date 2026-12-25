@@ -2,16 +2,30 @@
 
 from __future__ import annotations
 
+from collections import deque
 from pathlib import Path
+import ctypes
 import struct
 import sys
+
+import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.run_offload_dashboard import SRV_APPCHANNEL_FMT, pack_srv_appchannel_pkt
-from scripts.run_offload_server_dashboard import _pack_srv_appchannel_pkt
+from aideck_cpx_streamer.cpx.cpx import CPXFunction, CPXHeader, CPXTarget
+from aideck_cpx_streamer.cpx.transport.tcp import CPX_TCP_MTU, TCPHeader
+
+from offload.geometry import compute_frame_markers, default_himax_intrinsics, project_cf_to_pixel
+from offload.models.base import PosePrediction
+from scripts.run_offload_dashboard import (
+    DASHBOARD_HTML,
+    SRV_APPCHANNEL_FMT,
+    iter_cpx_tcp_packets,
+    pack_srv_appchannel_pkt,
+)
+from scripts.run_offload_server_dashboard import _draw_dashboard, _pack_srv_appchannel_pkt
 
 
 def test_pack_srv_appchannel_pkt_format_and_size() -> None:
@@ -44,3 +58,164 @@ def test_dashboards_never_send_cpx_replies() -> None:
         src = Path(rel).read_text(encoding="utf-8")
         assert ".send_reply(" not in src, f"{rel} must not call client.send_reply"
         assert "udp_send=False" in src, f"{rel} must pass udp_send=False"
+
+
+def _make_tcp_frame(payload: bytes) -> bytes:
+    hdr = TCPHeader(
+        length=len(payload),
+        cpx=CPXHeader(destination=CPXTarget.WIFI_HOST, function=CPXFunction.STREAMER, source=CPXTarget.GAP),
+    )
+    return bytes(hdr) + payload
+
+
+def test_iter_cpx_tcp_packets_drains_full_25748b_frame_in_1024b_chunks() -> None:
+    # Exact 7-packet layout for a 25,748 B offloaded frame: 6 x 4092 B + 1260 B.
+    pkt_payload_sizes = [4088, 4088, 4088, 4088, 4088, 4088, 1256]
+    payloads = [bytes([(i * 37) & 0xFF]) * sz for i, sz in enumerate(pkt_payload_sizes)]
+    wire = b"".join(_make_tcp_frame(p) for p in payloads)
+    assert len(wire) == 6 * 4092 + 1260
+
+    chunks = [(True, b"")] + [(False, wire[i : i + 1024]) for i in range(0, len(wire), 1024)]
+    out = list(iter_cpx_tcp_packets(iter(chunks)))
+    assert out[0] == (True, None)
+    packets = [pkt for reset, pkt in out if not reset]
+    assert len(packets) == 7
+    for pkt, expected in zip(packets, payloads):
+        assert pkt is not None
+        assert pkt.payload == expected
+
+
+def test_iter_cpx_tcp_packets_coalesced_and_reset_discards_partial() -> None:
+    p1 = b"alpha"
+    p2 = b"beta-payload"
+    partial = _make_tcp_frame(b"0123456789")[: 4 + 3]
+    p3 = b"gamma"
+
+    stream = [
+        (True, b""),
+        (False, _make_tcp_frame(p1) + _make_tcp_frame(p2) + partial),
+        (True, b""),
+        (False, _make_tcp_frame(p3)),
+    ]
+    out = list(iter_cpx_tcp_packets(iter(stream)))
+    assert [(r, p.payload if p is not None else None) for r, p in out] == [
+        (True, None),
+        (False, p1),
+        (False, p2),
+        (True, None),
+        (False, p3),
+    ]
+
+
+def test_iter_cpx_tcp_packets_oversize_aborts() -> None:
+    seen: list[int] = []
+    bad_hdr = bytes(
+        TCPHeader(
+            length=CPX_TCP_MTU + 1,
+            cpx=CPXHeader(destination=CPXTarget.WIFI_HOST, function=CPXFunction.STREAMER, source=CPXTarget.GAP),
+        )
+    )
+    out = list(iter_cpx_tcp_packets(iter([(True, b""), (False, bad_hdr)]), on_oversize=seen.append))
+    assert out == [(True, None)]
+    assert seen == [CPX_TCP_MTU + 1]
+    assert ctypes.sizeof(TCPHeader) == 4
+
+
+def test_project_cf_to_pixel_axes_and_distortion_clamp() -> None:
+    K = default_himax_intrinsics(160, 160)
+    center = project_cf_to_pixel(K, 1.5, 0.0, 0.0)
+    assert center is not None
+    assert abs(center[0] - 79.5) < 1e-4
+    assert abs(center[1] - 79.5) < 1e-4
+    assert center[2] is True
+
+    left = project_cf_to_pixel(K, 1.5, 0.5, 0.0)
+    right = project_cf_to_pixel(K, 1.5, -0.5, 0.0)
+    up = project_cf_to_pixel(K, 1.5, 0.0, 0.5)
+    assert left is not None and left[0] < 79.5
+    assert right is not None and right[0] > 79.5
+    assert up is not None and up[1] < 79.5
+
+    assert project_cf_to_pixel(K, 0.10, 0.0, 0.0) is None
+    assert project_cf_to_pixel(K, float("nan"), 0.0, 0.0) is None
+
+    dist = np.array([-0.088, 0.0, 0.0, 0.0], dtype=np.float32)
+    extreme_left = project_cf_to_pixel(K, 0.5, 20.0, 0.0, dist=dist)
+    assert extreme_left is not None
+    assert extreme_left[0] < 0.0
+    assert extreme_left[2] is False
+
+
+def test_compute_frame_markers_bearing_only_and_full_3d() -> None:
+    K = default_himax_intrinsics(160, 160)
+    dist = np.array([-0.088, 0.0, 0.0, 0.0], dtype=np.float32)
+
+    m_det = compute_frame_markers(
+        K, dist, gap8_xy=(1.5, 0.2), gap8_z=0.0, srv_detected=True, srv_xyz=(1.5, -0.1, 0.3)
+    )
+    assert m_det["srv"] is not None and m_det["srv"]["in_frame"] is True
+    assert m_det["online"] is not None
+    assert m_det["online"]["bearing_only"] is True
+    assert abs(m_det["online"]["v"] - m_det["srv"]["v"]) < 1e-4
+
+    m_miss = compute_frame_markers(
+        K, dist, gap8_xy=(1.5, 0.2), gap8_z=0.0, srv_detected=False, srv_xyz=(0.0, 0.0, 0.0)
+    )
+    assert m_miss["srv"] is None
+    assert m_miss["online"] is not None
+    assert m_miss["online"]["bearing_only"] is True
+    assert abs(m_miss["online"]["v"] - 48.0) < 1e-4
+
+    m_3d = compute_frame_markers(
+        K, dist, gap8_xy=(1.5, 0.2), gap8_z=0.25, srv_detected=False, srv_xyz=(0.0, 0.0, 0.0)
+    )
+    assert m_3d["online"] is not None
+    assert m_3d["online"]["bearing_only"] is False
+    assert m_3d["online"]["v"] < 79.5
+
+
+def test_draw_dashboard_marks_server_and_online_without_mutating_input() -> None:
+    K = default_himax_intrinsics(160, 160)
+    dist = np.array([-0.088, 0.0, 0.0, 0.0], dtype=np.float32)
+    gray = np.full((160, 160), 64, dtype=np.uint8)
+    gray_copy = gray.copy()
+    pred = PosePrediction(
+        detected=True,
+        x=1.6,
+        y=-0.25,
+        z=0.2,
+        phi=0.0,
+        infer_ms=17.5,
+        num_detections=1,
+        score=0.9,
+        raw_head_mm=(250.0, -200.0, 1600.0),
+        raw_lsho_mm=(400.0, 100.0, 1600.0),
+        raw_rsho_mm=(100.0, 100.0, 1600.0),
+    )
+    dash = _draw_dashboard(
+        gray,
+        K,
+        frame_count=1,
+        frame_id=7,
+        infer_ms=17.5,
+        offload_hz=12.0,
+        onboard_xy=(1.5, 0.25),
+        srv_pred=pred,
+        onboard_trail=deque([(1.5, 0.25)]),
+        srv_trail=deque([(1.6, -0.25)]),
+        dist=dist,
+        onboard_z=0.0,
+    )
+    assert dash.shape == (480, 900, 3)
+    assert dash.dtype == np.uint8
+    assert np.array_equal(gray, gray_copy)
+
+    # Verify both Server green (80, 240, 100) and Online amber (20, 175, 245) appear on the camera view
+    cam = dash[:, :480]
+    assert np.any(np.all(cam == np.array([80, 240, 100], dtype=np.uint8), axis=-1))
+    assert np.any(np.all(cam == np.array([20, 175, 245], dtype=np.uint8), axis=-1))
+
+
+def test_web_dashboard_html_contains_marker_overlays() -> None:
+    for token in ("frameOverlay", "radarCanvas", "ONLINE", "SERVER"):
+        assert token in DASHBOARD_HTML, f"DASHBOARD_HTML missing {token}"

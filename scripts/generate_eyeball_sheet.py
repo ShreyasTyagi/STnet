@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate high-resolution visual eyeball comparison sheets (PULP-Frontnet vs. Server Model)."""
+"""Generate high-resolution visual eyeball comparison sheets (IDSIA Baseline vs. Server Model)."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ from offload.geometry import default_himax_calibration, wrap_angle_rad
 DEFAULT_EYEBALL_GROUPS: list[tuple[str, str, list[tuple[int, str]]]] = [
     (
         "eyeball_1_biggest_diffs.png",
-        "Group 1 — Biggest PULP-Frontnet vs. Server Disagreements (Far, Close, Left Crop Cutoff, Edge+Back)",
+        "Group 1 — Biggest IDSIA Baseline vs. Server Disagreements (Far, Close, Left Crop Cutoff, Edge+Back)",
         [
             (429, "Far Range (~3.7 m) Disagreement"),
             (3398, "Very Close (~0.3 m) Disagreement"),
@@ -193,7 +193,7 @@ def render_eyeball_group(
             ax_img.plot(
                 uc, vc, marker="o", markersize=11, markerfacecolor="none",
                 markeredgecolor="#ff9f43", markeredgewidth=2.1,
-                label="PULP-Frontnet head",
+                label="IDSIA Baseline head",
             )
             if not in_b:
                 ax_img.text(uc, max(12.0, vc - 7), f"GAP8 off ({ug:.0f},{vg:.0f})", color="#ff9f43", fontsize=7, ha="center")
@@ -250,10 +250,10 @@ def render_eyeball_group(
         ax_map.set_xlabel("<- Left (+y)   [m]   Right (-y) ->", color="#8b949e", fontsize=8.0)
         ax_map.set_ylabel("Forward x [m]", color="#8b949e", fontsize=8.0)
 
-        # Plot PULP-Frontnet point + arrow
+        # Plot IDSIA Baseline point + arrow
         if math.isfinite(gx) and math.isfinite(gy):
             px_g, py_g = -gy, gx
-            ax_map.plot(px_g, py_g, marker="o", markersize=8, color="#ff9f43", label="PULP-Frontnet", zorder=4)
+            ax_map.plot(px_g, py_g, marker="o", markersize=8, color="#ff9f43", label="IDSIA Baseline", zorder=4)
             if math.isfinite(gphi):
                 dx_a = 0.34 * math.sin(gphi)
                 dy_a = -0.34 * math.cos(gphi)
@@ -280,7 +280,7 @@ def render_eyeball_group(
         sphi_deg = _wrap_deg(sphi)
 
         lines = [
-            f"PULP-Frontnet (160x96):",
+            f"IDSIA Baseline (160x96):",
             f"  x={_fmt(gx, '.2f')} m  y={_fmt(gy, '+.2f')} m",
             f"  z={_fmt(gz, '+.2f')} m  phi={_fmt(gphi_deg, '+.0f', 'd')}",
             f"  KF=({_fmt(gkx, '.2f')}, {_fmt(gky, '+.2f')})",
@@ -366,7 +366,7 @@ def build_eyeball_html(
 <html lang="en">
 <head>
 <meta charset="utf-8"/>
-<title>PULP-Frontnet vs Server Eyeball Frame Comparison ({html.escape(session_dir.name)})</title>
+<title>IDSIA Baseline vs Server Eyeball Frame Comparison ({html.escape(session_dir.name)})</title>
 <style>
   body {{ margin: 0; padding: 20px; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, monospace; background: #0d1117; color: #e6edf3; }}
   h1 {{ font-size: 20px; margin: 0 0 8px 0; }}
@@ -379,16 +379,16 @@ def build_eyeball_html(
 </style>
 </head>
 <body>
-  <h1>PULP-Frontnet vs. Server Model — Eyeball Frame Comparison ({html.escape(session_dir.name)})</h1>
+  <h1>IDSIA Baseline vs. Server Model — Eyeball Frame Comparison ({html.escape(session_dir.name)})</h1>
   <div class="sub">
-    Orange circle/arrow = PULP-Frontnet (GAP8 160x96) &nbsp;|&nbsp;
+    Orange circle/arrow = IDSIA Baseline (GAP8 160x96) &nbsp;|&nbsp;
     Cyan cross/arrow = Server YOLOv8s-Pose + MeTRAbs (160x160) &nbsp;|&nbsp;
     Dashed red line = GAP8 96-row crop cutoff &nbsp;|&nbsp;
     Dark raw frames shown with pure linear constant gain (zero blur / zero EMA).
   </div>
   <table>
     <thead>
-      <tr><th>seq</th><th>t</th><th>Regime</th><th>PULP-Frontnet (x, y, phi)</th><th>Server 160x160 (x, y, phi)</th><th>Conf</th><th>Server 160x96 Crop</th><th>|dXY|</th><th>dPhi</th></tr>
+      <tr><th>seq</th><th>t</th><th>Regime</th><th>IDSIA Baseline (x, y, phi)</th><th>Server 160x160 (x, y, phi)</th><th>Conf</th><th>Server 160x96 Crop</th><th>|dXY|</th><th>dPhi</th></tr>
     </thead>
     <tbody>
       {rows_html}
@@ -548,7 +548,7 @@ def auto_select_eyeball_groups(
     return [
         (
             "eyeball_1_biggest_diffs.png",
-            "Group 1 — Biggest PULP-Frontnet vs. Server Disagreements",
+            "Group 1 — Biggest IDSIA Baseline vs. Server Disagreements",
             g1,
         ),
         (

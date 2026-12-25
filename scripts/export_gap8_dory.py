@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export a trained Gap8Frontnet (160x32) checkpoint to flashable DORY C + .hex files."""
+"""Export a trained STnetBackbone (160x32) checkpoint to flashable DORY C + .hex files."""
 
 from __future__ import annotations
 
@@ -13,8 +13,8 @@ import torch
 from torch.utils.data import DataLoader, TensorDataset
 
 from offload.models.dory_export import export_gap8_dory_160x32
-from offload.models.gap8_frontnet import (
-    Gap8Frontnet,
+from offload.models.stnet_backbone import (
+    STnetBackbone,
     _extract_state_dict,
     _infer_config_from_state_dict,
     calibrate_act_alphas,
@@ -23,7 +23,7 @@ from offload.models.gap8_frontnet import (
 
 
 def _calibrate_from_session_or_synthetic(
-    model: Gap8Frontnet,
+    model: STnetBackbone,
     calib_session: str | None,
 ) -> tuple[dict[str, float], np.ndarray | None]:
     imgs: list[np.ndarray] = []
@@ -56,11 +56,11 @@ def _calibrate_from_session_or_synthetic(
 
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model-path", required=True, help="Trained Gap8Frontnet checkpoint (.pt)")
+    parser.add_argument("--model-path", required=True, help="Trained STnetBackbone checkpoint (.pt)")
     parser.add_argument(
         "--out-dir",
         required=True,
-        help="Destination DORY network dir (e.g. firmware/gap8_streamer/networks/gap8_frontnet_ae1)",
+        help="Destination DORY network dir (e.g. firmware/gap8_streamer/networks/gap8_backbone_ae1)",
     )
     parser.add_argument(
         "--calib-session",
@@ -93,7 +93,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         raise SystemExit(f"DORY C/.hex exporter requires config 160x32, got {config_name}")
 
     head_mode = str(args.head_mode or meta.get("head_mode") or "direct")
-    model = Gap8Frontnet.from_config("160x32", head_mode=head_mode, dropout=0.0)
+    model = STnetBackbone.from_config("160x32", head_mode=head_mode, dropout=0.0)
     model.load_state_dict(sd, strict=True)
     model.eval()
 

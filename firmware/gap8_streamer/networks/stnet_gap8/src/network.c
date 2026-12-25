@@ -420,10 +420,10 @@ static void execute_layer_fork(void *layer_args) {
 }
 
 static float network_out_eps[NETWORK_OUTPUT_COUNT] = {
-  5.9758158945335231e-06f, 7.8988619078165583e-06f, 2.5932557442609005e-11f, 2.5932557442609005e-11f
+  2.5379456096400698e-06f, 3.9648143597050692e-06f, 2.4999027899242864e-06f, 3.2662780232059725e-06f
 };
 
-#define GAP8_FRONTNET_HEAD_UNORM 1
+#define GAP8_STNET_HEAD_UNORM 1
 void network_dequantize_output(const NETWORK_OUTPUT_TYPE *l2_output, float *l2_output_f32) {
   for (int i = 0; i < NETWORK_OUTPUT_COUNT; i++) {
     l2_output_f32[i] = l2_output[i] * network_out_eps[i];

@@ -1,4 +1,4 @@
-"""Train the final STNet policy head across AE=1 + AE=0 clips, save models/stnet.pt, and export C header."""
+"""Train the final STNet policy head across AE=1 + AE=0 clips, save models/STnet.pt, and export C header."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ def main() -> None:
     ap.add_argument("--delay-s", type=float, default=0.075)
     ap.add_argument("--episodes", type=int, default=60)
     ap.add_argument("--gamma", type=float, default=0.90)
-    ap.add_argument("--out-pt", default="models/stnet.pt")
+    ap.add_argument("--out-pt", default="models/STnet.pt")
     ap.add_argument("--out-h", default="firmware/stm32_datacap/include/rl_offload_policy.h")
     args = ap.parse_args()
 
@@ -35,7 +35,7 @@ def main() -> None:
     train_env = OffloadEnv(ae1_train + ae0_train, lam=args.lam, delay_s=args.delay_s)
     agent = train_dqn(train_env, episodes=args.episodes, gamma=args.gamma)
 
-    # Assemble STNet with frozen Gap8Frontnet + trained policy head
+    # Assemble STNet with frozen STnetBackbone + trained policy head
     stnet = STNet.from_checkpoints()
     stnet.policy.load_state_dict(agent.online_net.state_dict())
     stnet.policy.eval()

@@ -184,8 +184,8 @@ def test_radio_link_monitor_logging_and_summary(tmp_path: Path) -> None:
             "cf_radio_connected": 1,
             "cf_radio_rx_uc": 100,
             "cf_vbat_v": 4.05,
-            "cf_frontnet_latency_ms": 12,
-            "cf_frontnet_hz": 30,
+            "cf_onboard_latency_ms": 12,
+            "cf_onboard_hz": 30,
             "cf_kf_us": 35,
         },
         host_ts_s=1000.0,
@@ -219,7 +219,7 @@ def test_radio_link_monitor_logging_and_summary(tmp_path: Path) -> None:
     df_r = pd.read_csv(tmp_path / "radio_link.csv")
     assert len(df_r) == 2
     assert "radio_uplink_congestion" in df_r.columns
-    assert "cf_frontnet_latency_ms" in df_r.columns
+    assert "cf_onboard_latency_ms" in df_r.columns
 
 
 def test_radio_link_monitor_nan_snapshot_and_missing_toc_vars(tmp_path: Path) -> None:
@@ -275,12 +275,12 @@ def test_radio_link_monitor_nan_snapshot_and_missing_toc_vars(tmp_path: Path) ->
         def __init__(self, present: set[str]) -> None:
             self.log = _FakeLog(present)
 
-    cf = _FakeCf({"radio.rssi", "pm.vbat", "frontnet.inf_latency"})
+    cf = _FakeCf({"radio.rssi", "pm.vbat", "track.inf_latency"})
     rm._setup_log_configs(cf, _FakeLogConfig)
     started_vars = [v for lg in rm._log_configs if lg.started for v in lg.vars]
     assert "radio.rssi" in started_vars
     assert "pm.vbat" in started_vars
-    assert "frontnet.inf_latency" in started_vars
+    assert "track.inf_latency" in started_vars
     assert "radio.numRxUc" not in started_vars
 
     summary = rm.summary_dict()
@@ -370,7 +370,7 @@ def test_capture_session_against_mock_cpx_server(tmp_path: Path) -> None:
     assert int(im0[0, 0]) == 20
     assert not (out_dir / "frames_enhanced").exists()
 
-    # Verify body-frame & world-frame Frontnet KF columns were populated
+    # Verify body-frame & world-frame STnet KF columns were populated
     assert np.isfinite(df.loc[0, "gap8_kf_x"])
     assert np.isfinite(df.loc[0, "gap8_kf_ms"])
     assert np.isfinite(df.loc[0, "world_kf_x"])

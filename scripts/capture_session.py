@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Capture 160x160 Himax frames + live GAP8 Frontnet predictions + Wi-Fi stats + optional webcam."""
+"""Capture 160x160 Himax frames + live GAP8 STnet predictions + Wi-Fi stats + optional webcam."""
 
 from __future__ import annotations
 
@@ -31,8 +31,8 @@ from offload.kalman import (
     Point,
     Pose,
     compute_subject_pose_in_odom_frame,
-    frontnet_kf_default_config,
-    frontnet_kf_update,
+    pose_kf_default_config,
+    pose_kf_update,
     pack_filtered_pose,
     quat_xyzw_to_yaw,
     quatdecompress,
@@ -234,7 +234,7 @@ def _align_gap8_predictions(rows: list[dict[str, Any]], gap8_lag: int) -> None:
 
 
 def _populate_aligned_kf_columns(rows: list[dict[str, Any]]) -> None:
-    """Run exact 1:1 Frontnet KF over lag-aligned GAP8 predictions."""
+    """Run exact 1:1 STnet KF over lag-aligned GAP8 predictions."""
     if not rows:
         return
     kf_out = run_kf_on_series(
@@ -460,8 +460,8 @@ def run_capture_session(
     jitter_list: list[float] = []
     stream_mbps_list: list[float] = []
 
-    body_kf = frontnet_kf_default_config()
-    world_kf = frontnet_kf_default_config()
+    body_kf = pose_kf_default_config()
+    world_kf = pose_kf_default_config()
     world_kf_updates = 0
     kf_times_ms: list[float] = []
     temp_filter = TemporalFrameFilter(
@@ -493,7 +493,7 @@ def run_capture_session(
             drone_yaw = quat_xyzw_to_yaw(qx, qy, qz, qw)
 
             t_kf0 = time.perf_counter()
-            live_body_odom = frontnet_kf_update(
+            live_body_odom = pose_kf_update(
                 body_kf,
                 Pose(
                     position=Point(timestamp=host_ts, x=inf_x, y=inf_y, z=inf_z),
@@ -510,7 +510,7 @@ def run_capture_session(
                     inf_x, inf_y, inf_z, inf_phi,
                     timestamp_s=host_ts,
                 )
-                world_odom = frontnet_kf_update(world_kf, subj_pose)
+                world_odom = pose_kf_update(world_kf, subj_pose)
                 world_kf_x = world_odom.pose.position.x
                 world_kf_y = world_odom.pose.position.y
                 world_kf_z = world_odom.pose.position.z
@@ -811,7 +811,7 @@ def main() -> None:
     parser.add_argument("--gt-x", type=float, default=float("nan"), help="Static GT x [m]")
     parser.add_argument("--gt-y", type=float, default=float("nan"), help="Static GT y [m]")
     parser.add_argument("--gt-phi", type=float, default=float("nan"), help="Static GT phi [rad]")
-    parser.add_argument("--gap8-lag", type=int, default=1, help="GAP8 metadata.inference lag in frames (1 for upstream pulp-frontnet)")
+    parser.add_argument("--gap8-lag", type=int, default=1, help="GAP8 metadata.inference lag in frames (1 for upstream idsia-baseline)")
     parser.add_argument("--guided-part-a", action="store_true", help="Interactive wizard walking through all 7 Part A spots + +/-45 deg turns")
     parser.add_argument("--no-wifi-stats", action="store_true", help="Disable ping/iw/ss Wi-Fi telemetry collection")
     parser.add_argument("--wifi-iface", default=None, help="Wireless interface override (auto-detected by default)")

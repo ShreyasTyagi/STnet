@@ -1,0 +1,1 @@
+obj-y += tracking_min3d.o
