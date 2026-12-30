@@ -122,7 +122,7 @@ class UnifiedSTNet(nn.Module):
         config_name: str = "160x32",
         head_mode: str = "unorm",
         n_actions: int = 2,
-        prior_dim: int = 7,
+        prior_dim: int = 6,
     ) -> None:
         super().__init__()
         if arch not in UNIFIED_ARCHS:

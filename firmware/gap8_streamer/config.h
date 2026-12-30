@@ -74,6 +74,7 @@
 
 /************************* STREAMER SETTINGS **************************/
 #define STREAMER_RECEIVE_CHECKSUM
+#define CPX_SPI_BIDIRECTIONAL
 
 /*************************** GPIO SETTINGS ****************************/
 #define GPIO_LED         PI_GPIO_A2_PAD_14_A2

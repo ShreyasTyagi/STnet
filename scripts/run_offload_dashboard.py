@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Unified STnet NPU Offload Server + Crazyradio Flight Control Web Dashboard.
+"""Unified STnet NPU Offload Server + Optional Crazyradio Flight Control Web Dashboard.
 
-Architecture (NINA firmware 100% unmodified):
-  1. Unidirectional CPX TCP receive (aideck.local:5000, udp_send=False — zero
-     CPX replies sent back to NINA, identical to verified capture_session.py).
+Architecture (NINA and STM32 binaries 100% unmodified):
+  1. Bidirectional CPX over Wi-Fi (aideck.local:5000, draining TCP receive).
   2. Stateless Intel NPU inference (MetrabsOvRunner).
-  3. 12-byte Crazyradio PA AppChannel return (frame_id, detected, srv_x, srv_y)
-     -> bare-minimum STM32 tracking_min3d.c -> 20-byte CRC32 "!SRV" over UART1
-     -> GAP8 onboard kalman 2 rewind-and-replay.
-  4. Local Web Dashboard (http://127.0.0.1:8080) with auto-reconnect and
-     bounded background PNG disk writer so I/O never stalls TCP.
+  3. 25-byte Wi-Fi CPX reply (OffboardBuffer, STREAMER_TYPE_INFERENCE, UDP by
+     default or TCP with --no-udp-send) -> NINA -> SPI (7.2 MHz) -> GAP8
+     streamer_rx_task -> onboard kalman 2 rewind-and-replay.
+  4. Optional Crazyradio PA link for flight control & telemetry (--no-radio to
+     disable). Local Web Dashboard (http://127.0.0.1:8080) with auto-reconnect
+     and bounded background PNG disk writer so I/O never stalls TCP.
 """
 
 from __future__ import annotations
@@ -33,6 +33,7 @@ import cv2
 import numpy as np
 from aideck_cpx_streamer.cpx import StreamerClient
 from aideck_cpx_streamer.cpx.cpx import CPXPacket
+from aideck_cpx_streamer.cpx.streamer import OffboardBuffer, StreamerType
 from aideck_cpx_streamer.cpx.transport.tcp import CPX_TCP_MTU, TCPHeader
 import cflib.crtp
 from cflib.crazyflie import Crazyflie
@@ -41,6 +42,7 @@ from cflib.crazyflie.syncCrazyflie import SyncCrazyflie
 
 from offload.geometry import compute_frame_markers, default_himax_intrinsics
 from offload.models.metrabs_ov_runner import MetrabsOvRunner
+from offload.wifi_monitor import WIFI_SNAPSHOT_KEYS, WifiMonitor
 
 
 SRV_APPCHANNEL_FMT = "<HBBff"  # 12 bytes matching STM32 srv_app_pkt_t
@@ -52,6 +54,54 @@ def pack_srv_appchannel_pkt(frame_id: int, detected: bool, srv_x: float, srv_y: 
     x = float(srv_x) if det else 0.0
     y = float(srv_y) if det else 0.0
     return struct.pack(SRV_APPCHANNEL_FMT, int(frame_id) & 0xFF, det, 0, x, y)
+
+
+def pack_wifi_offboard_reply(
+    metadata: Any,
+    detected: bool,
+    srv_x: float,
+    srv_y: float,
+    srv_z: float = 0.0,
+    srv_phi: float = 0.0,
+) -> OffboardBuffer:
+    """Pack 25-byte Wi-Fi CPX OffboardBuffer matching GAP8 offboard_buffer_t (<IBIffff)."""
+    reply = OffboardBuffer()
+    reply.stats.reply_frame_timestamp = int(metadata.frame_timestamp) & 0xFFFFFFFF
+    reply.stats.reply_frame_id = int(metadata.frame_id) & 0xFF
+    if detected:
+        # Non-zero sentinel prevents dropping valid detections before STM32 !STA arrives.
+        reply.inference_stamped.stm32_timestamp = (int(metadata.state.timestamp) & 0xFFFFFFFF) or 1
+        reply.inference_stamped.x = float(srv_x)
+        reply.inference_stamped.y = float(srv_y)
+        reply.inference_stamped.z = float(srv_z)
+        reply.inference_stamped.phi = float(srv_phi)
+    else:
+        reply.inference_stamped.stm32_timestamp = 0
+        reply.inference_stamped.x = 0.0
+        reply.inference_stamped.y = 0.0
+        reply.inference_stamped.z = 0.0
+        reply.inference_stamped.phi = 0.0
+    return reply
+
+
+def send_wifi_server_pose(
+    client: StreamerClient,
+    metadata: Any,
+    detected: bool,
+    srv_x: float,
+    srv_y: float,
+    srv_z: float = 0.0,
+    srv_phi: float = 0.0,
+) -> bool:
+    """Send 25-byte pose reply over Wi-Fi CPX (STREAMER_TYPE_INFERENCE)."""
+    reply = pack_wifi_offboard_reply(metadata, detected, srv_x, srv_y, srv_z, srv_phi)
+    try:
+        client.send_buffer(StreamerType.INFERENCE, reply)
+        client.replies_sent = True
+        return True
+    except OSError as exc:
+        print(f"[cpx] Wi-Fi reply send failed: {exc}", flush=True)
+        return False
 
 
 def iter_cpx_tcp_packets(
@@ -209,7 +259,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <span class="k">Total Cam Frames</span><span class="v" id="totCam">0</span>
             <span class="k">Frames Offloaded</span><span class="v" id="offCnt">0 (0.0%)</span>
             <span class="k">Offload Rate</span><span class="v" id="offHz">0.0 Hz</span>
-            <span class="k">Radio Reply Sent</span><span class="v" id="replySent">0</span>
+            <span class="k">Wi-Fi Reply Sent</span><span class="v" id="replySent">0</span>
+            <span class="k">Wi-Fi RTT</span><span class="v" id="wifiRtt">-</span>
+            <span class="k">Ping / Jitter</span><span class="v" id="wifiPing">-</span>
+            <span class="k">Wi-Fi Signal</span><span class="v" id="wifiSig">-</span>
+            <span class="k">Link RX / TX</span><span class="v" id="wifiRate">-</span>
+            <span class="k">TCP RTT / Retrans</span><span class="v" id="wifiTcpRtt">-</span>
             <span class="k">NPU Latency</span><span class="v" id="npuMs">-</span>
             <span class="k">Server Status</span><span class="v" id="srvDet">-</span>
             <span class="k">Online / GAP8 STnet (x, y)</span><span class="v" id="gapXY" style="color:var(--amber)">-</span>
@@ -513,6 +568,17 @@ async function poll() {
     document.getElementById("offCnt").textContent = `${d.offload.count} (${d.offload.pct.toFixed(1)}%)`;
     document.getElementById("offHz").textContent = d.offload.hz.toFixed(1) + " Hz";
     document.getElementById("replySent").textContent = d.offload.reply_sent;
+    document.getElementById("wifiRtt").textContent = (d.offload.wifi_rtt_ms !== null && Number.isFinite(d.offload.wifi_rtt_ms)) ? `${d.offload.wifi_rtt_ms.toFixed(1)} ms` : "-";
+    const pingOk = d.offload.wifi_ping_ms !== null && Number.isFinite(d.offload.wifi_ping_ms);
+    const jitOk = d.offload.wifi_ping_jitter_ms !== null && Number.isFinite(d.offload.wifi_ping_jitter_ms);
+    document.getElementById("wifiPing").textContent = pingOk ? `${d.offload.wifi_ping_ms.toFixed(1)} ms` + (jitOk ? ` (±${d.offload.wifi_ping_jitter_ms.toFixed(1)})` : "") : "-";
+    document.getElementById("wifiSig").textContent = (d.offload.wifi_signal_dbm !== null && Number.isFinite(d.offload.wifi_signal_dbm)) ? `${d.offload.wifi_signal_dbm.toFixed(0)} dBm` : "-";
+    const rxOk = d.offload.wifi_rx_mbps !== null && Number.isFinite(d.offload.wifi_rx_mbps);
+    const txOk = d.offload.wifi_tx_mbps !== null && Number.isFinite(d.offload.wifi_tx_mbps);
+    document.getElementById("wifiRate").textContent = (rxOk || txOk) ? `${rxOk ? d.offload.wifi_rx_mbps.toFixed(1) : "--"} / ${txOk ? d.offload.wifi_tx_mbps.toFixed(1) : "--"} Mbps` : "-";
+    const tcpOk = d.offload.wifi_tcp_rtt_ms !== null && Number.isFinite(d.offload.wifi_tcp_rtt_ms);
+    const retOk = d.offload.wifi_tcp_retrans !== null && Number.isFinite(d.offload.wifi_tcp_retrans);
+    document.getElementById("wifiTcpRtt").textContent = tcpOk ? `${d.offload.wifi_tcp_rtt_ms.toFixed(1)} ms` + (retOk ? ` / ${Math.round(d.offload.wifi_tcp_retrans)}` : "") : "-";
     document.getElementById("npuMs").textContent = d.offload.infer_ms.toFixed(1) + " ms";
     document.getElementById("srvDet").textContent = d.offload.srv_detected ? "DETECTED" : "MISSED";
     document.getElementById("gapXY").textContent = `(${d.offload.gap8_x.toFixed(2)}, ${d.offload.gap8_y.toFixed(2)}) m`;
@@ -547,12 +613,31 @@ class DashboardState:
         }
         self.offload = {
             "total_cam_frames": 0, "count": 0, "pct": 0.0, "hz": 0.0, "reply_sent": 0,
+            "wifi_rtt_ms": None,
+            "wifi_ping_ms": None, "wifi_ping_jitter_ms": None,
+            "wifi_signal_dbm": None, "wifi_rx_mbps": None, "wifi_tx_mbps": None,
+            "wifi_tcp_rtt_ms": None, "wifi_tcp_retrans": None,
             "infer_ms": 0.0, "srv_detected": False,
             "gap8_x": 0.0, "gap8_y": 0.0, "srv_x": 0.0, "srv_y": 0.0, "xy_err_m": None,
         }
         self.markers: dict[str, Any] = {"frame_w": 160, "frame_h": 160, "srv": None, "online": None}
         self.trails: dict[str, deque[list[float]]] = {"srv": deque(maxlen=35), "online": deque(maxlen=35)}
         self.frame_b64 = ""
+
+
+def _fmt_wifi_cell(val: Any) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, float):
+        return f"{val:.4f}" if np.isfinite(val) else ""
+    return str(val)
+
+
+def _wifi_float_or_none(snap: dict[str, Any], key: str) -> Optional[float]:
+    val = snap.get(key)
+    if isinstance(val, (int, float)) and np.isfinite(val):
+        return float(val)
+    return None
 
 
 class AsyncFrameWriter:
@@ -669,20 +754,6 @@ class RadioController:
                     self.state.radio_connected = False
             time.sleep(2.0)
 
-    def send_server_pose(self, frame_id: int, detected: bool, srv_x: float, srv_y: float) -> bool:
-        pkt = pack_srv_appchannel_pkt(frame_id, detected, srv_x, srv_y)
-        try:
-            with self._tx_lock:
-                if self.scf is None:
-                    return False
-                self.scf.cf.appchannel.send_packet(pkt)
-            with self.state.lock:
-                self.state.offload["reply_sent"] += 1
-            return True
-        except Exception as exc:
-            print(f"[radio] appchannel send failed: {exc}", flush=True)
-            return False
-
     def set_param(self, name: str, value: str) -> bool:
         with self._tx_lock:
             if self.scf is None:
@@ -761,14 +832,20 @@ def main() -> None:
     ap.add_argument("--ui-port", type=int, default=8080, help="Local web dashboard port")
     ap.add_argument("--ov-device", default="NPU", choices=["NPU", "GPU", "CPU"])
     ap.add_argument("--model-path", default="models/metrabs_mob3l_y4t_ov")
-    ap.add_argument("--no-udp-send", action="store_false", dest="udp_send", help="Deprecated no-op (CPX replies disabled)")
+    ap.add_argument("--no-udp-send", action="store_false", dest="udp_send", default=True, help="Send Wi-Fi replies over TCP instead of UDP (default: UDP)")
+    ap.add_argument("--no-radio", action="store_true", help="Disable Crazyradio flight control link")
     ap.add_argument("--log-dir", default=None)
     ap.add_argument("--no-log", action="store_true")
+    ap.add_argument("--wifi-iface", default=None)
+    ap.add_argument("--ping-interval", type=float, default=0.2)
+    ap.add_argument("--poll-interval", type=float, default=0.2)
+    ap.add_argument("--no-wifi-stats", action="store_true")
     args = ap.parse_args()
 
     state = DashboardState()
     radio = RadioController(args.radio_uri, state)
-    radio.start()
+    if not args.no_radio:
+        radio.start()
     http_srv = start_web_ui(state, radio, args.ui_port)
     print(f"[ui] Dashboard running at http://127.0.0.1:{args.ui_port}", flush=True)
 
@@ -780,6 +857,7 @@ def main() -> None:
     log_file = None
     log_writer = None
     frame_writer: Optional[AsyncFrameWriter] = None
+    wifi_mon: Optional[WifiMonitor] = None
     if not args.no_log:
         out_dir = Path(args.log_dir) if args.log_dir else Path(f"results/live_sessions/session_{time.strftime('%Y%m%d_%H%M%S')}")
         frames_dir = out_dir / "offloaded_frames"
@@ -787,12 +865,23 @@ def main() -> None:
         frame_writer = AsyncFrameWriter(frames_dir, maxsize=64)
         log_file = open(out_dir / "offload_log.csv", "w", newline="")
         log_writer = csv.writer(log_file)
-        log_writer.writerow(["count", "frame_id", "host_ts", "gap8_x", "gap8_y", "srv_detected", "srv_x", "srv_y", "srv_z", "srv_phi", "infer_ms"])
+        log_writer.writerow(["count", "frame_id", "host_ts", "gap8_x", "gap8_y", "srv_detected", "srv_x", "srv_y", "srv_z", "srv_phi", "infer_ms", "wifi_rtt_ms", *WIFI_SNAPSHOT_KEYS])
+        if not args.no_wifi_stats:
+            wifi_mon = WifiMonitor(
+                host=args.host,
+                port=args.port,
+                iface=args.wifi_iface,
+                out_dir=out_dir,
+                ping_interval_s=args.ping_interval,
+                poll_interval_s=args.poll_interval,
+            )
+            wifi_mon.start()
 
     stop_evt = threading.Event()
     prev_xy: Optional[tuple[float, float]] = None
     rx_times: deque[float] = deque(maxlen=30)
     infer_ms_all: list[float] = []
+    wifi_rtt_ms_all: list[float] = []
     det_count = 0
     xy_errs: list[float] = []
     count = 0
@@ -804,8 +893,8 @@ def main() -> None:
         while not stop_evt.is_set():
             client: Optional[StreamerClient] = None
             try:
-                # Never send CPX replies to NINA (keeps NINA 100% unidirectional like capture_session.py).
-                client = StreamerClient(print, args.host, args.port, udp_send=False)
+                # Send Wi-Fi CPX pose replies (UDP by default, TCP with --no-udp-send).
+                client = StreamerClient(print, args.host, args.port, udp_send=args.udp_send)
                 _install_draining_tcp_receive(client)
                 for frame, _tof, metadata in client.receive():
                     if stop_evt.is_set():
@@ -832,7 +921,23 @@ def main() -> None:
                     if pred.detected:
                         prev_xy = (pred.x, pred.y)
                         det_count += 1
-                    radio.send_server_pose(fid, bool(pred.detected), pred.x, pred.y)
+                    wifi_reply_ok = send_wifi_server_pose(
+                        client,
+                        metadata,
+                        bool(pred.detected),
+                        pred.x,
+                        pred.y,
+                        pred.z,
+                        pred.phi,
+                    )
+                    reply_frame_ts = int(metadata.reply_frame_timestamp)
+                    wifi_rtt_ms = (
+                        ((int(metadata.reply_recv_timestamp) - reply_frame_ts) & 0xFFFFFFFF) / 1000.0
+                        if reply_frame_ts != 0
+                        else None
+                    )
+                    if wifi_rtt_ms is not None:
+                        wifi_rtt_ms_all.append(wifi_rtt_ms)
 
                     gx, gy, gz = float(metadata.inference.x), float(metadata.inference.y), float(metadata.inference.z)
                     markers = compute_frame_markers(
@@ -855,6 +960,7 @@ def main() -> None:
 
                     _, jpg = cv2.imencode(".jpg", gray, [cv2.IMWRITE_JPEG_QUALITY, 80])
                     b64 = base64.b64encode(jpg.tobytes()).decode("ascii")
+                    wifi_snap = wifi_mon.latest_snapshot() if wifi_mon is not None else {}
                     with state.lock:
                         state.cpx_connected = True
                         state.frame_b64 = b64
@@ -863,11 +969,21 @@ def main() -> None:
                             state.trails["online"].append([round(gx, 3), round(gy, 3)])
                         if pred.detected and np.isfinite(pred.x) and np.isfinite(pred.y):
                             state.trails["srv"].append([round(float(pred.x), 3), round(float(pred.y), 3)])
+                        if wifi_reply_ok:
+                            state.offload["reply_sent"] += 1
                         state.offload.update({
                             "total_cam_frames": total_cam_frames,
                             "count": count,
                             "pct": 100.0 * count / max(1, total_cam_frames),
                             "hz": hz,
+                            "wifi_rtt_ms": wifi_rtt_ms,
+                            "wifi_ping_ms": _wifi_float_or_none(wifi_snap, "wifi_ping_rtt_ms"),
+                            "wifi_ping_jitter_ms": _wifi_float_or_none(wifi_snap, "wifi_ping_jitter_ms"),
+                            "wifi_signal_dbm": _wifi_float_or_none(wifi_snap, "wifi_signal_dbm"),
+                            "wifi_rx_mbps": _wifi_float_or_none(wifi_snap, "wifi_rx_bitrate_mbps"),
+                            "wifi_tx_mbps": _wifi_float_or_none(wifi_snap, "wifi_tx_bitrate_mbps"),
+                            "wifi_tcp_rtt_ms": _wifi_float_or_none(wifi_snap, "wifi_tcp_rtt_ms"),
+                            "wifi_tcp_retrans": _wifi_float_or_none(wifi_snap, "wifi_tcp_retrans"),
                             "infer_ms": infer_ms,
                             "srv_detected": bool(pred.detected),
                             "gap8_x": gx, "gap8_y": gy,
@@ -885,6 +1001,8 @@ def main() -> None:
                             f"{pred.x:.4f}" if pred.detected else "", f"{pred.y:.4f}" if pred.detected else "",
                             f"{pred.z:.4f}" if pred.detected else "", f"{pred.phi:.4f}" if pred.detected else "",
                             f"{infer_ms:.2f}",
+                            _fmt_wifi_cell(wifi_rtt_ms),
+                            *[_fmt_wifi_cell(wifi_snap.get(k)) for k in WIFI_SNAPSHOT_KEYS],
                         ])
                         if log_file is not None:
                             log_file.flush()
@@ -915,6 +1033,18 @@ def main() -> None:
             frame_writer.close()
         if log_file is not None:
             log_file.close()
+        wifi_sum: Optional[dict[str, Any]] = None
+        if wifi_mon is not None:
+            wifi_mon.stop()
+            if out_dir is not None:
+                wifi_mon.write_summary()
+                wifi_sum = wifi_mon.summary_dict()
+                try:
+                    from offload.analysis import plot_wifi_diagnostics
+
+                    plot_wifi_diagnostics(out_dir, out_dir / "wifi_diagnostics.png")
+                except Exception as exc:
+                    print(f"[wifi] diagnostics plot skipped: {exc}", flush=True)
         if out_dir is not None and count > 0:
             dur_s = max(1e-3, time.time() - t_start)
             lat_arr = np.asarray(infer_ms_all, dtype=np.float64)
@@ -925,7 +1055,8 @@ def main() -> None:
                 "host": args.host, "ov_device": args.ov_device, "duration_s": round(dur_s, 2),
                 "total_camera_frames": tot, "frames_offloaded": count, "frames_kept_onboard": tot - count,
                 "offload_pct": round(100.0 * count / tot, 2), "avg_offload_hz": round(count / dur_s, 2),
-                "radio_replies_sent": reply_sent,
+                "wifi_replies_sent": reply_sent,
+                "wifi_rtt_med_ms": round(float(np.median(wifi_rtt_ms_all)), 2) if wifi_rtt_ms_all else None,
                 "server_detected_frames": det_count, "server_detection_pct": round(100.0 * det_count / count, 2),
                 "png_dropped": frame_writer.dropped if frame_writer is not None else 0,
                 "npu_infer_med_ms": round(float(np.median(lat_arr)), 2),
@@ -933,16 +1064,30 @@ def main() -> None:
                 "gap8_vs_srv_mae_xy_m": round(float(np.mean(xy_errs)), 4) if xy_errs else None,
                 "gap8_vs_srv_rmse_xy_m": round(float(np.sqrt(np.mean(np.square(xy_errs)))), 4) if xy_errs else None,
             }
+            if wifi_sum is not None:
+                summary["wifi_summary"] = wifi_sum
             (out_dir / "session_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-            (out_dir / "session_report.md").write_text(
-                f"# Live STnet Offload Session Report\n\n"
-                f"- **Total Camera Frames:** `{tot}`\n"
-                f"- **Frames Offloaded:** `{count} / {tot}` (`{summary['offload_pct']}%`, `{summary['avg_offload_hz']} Hz`)\n"
-                f"- **Radio Replies Sent:** `{reply_sent}`\n"
-                f"- **NPU Latency:** `{summary['npu_infer_med_ms']} ms` med / `{summary['npu_infer_p95_ms']} ms` P95\n"
-                f"- **GAP8 STnet vs NPU:** MAE `{summary['gap8_vs_srv_mae_xy_m']} m` | RMSE `{summary['gap8_vs_srv_rmse_xy_m']} m`\n",
-                encoding="utf-8",
-            )
+            report_lines = [
+                "# Live STnet Offload Session Report\n",
+                f"- **Total Camera Frames:** `{tot}`",
+                f"- **Frames Offloaded:** `{count} / {tot}` (`{summary['offload_pct']}%`, `{summary['avg_offload_hz']} Hz`)",
+                f"- **Wi-Fi Replies Sent:** `{reply_sent}`",
+                f"- **Wi-Fi RTT (med):** `{summary['wifi_rtt_med_ms']} ms`",
+                f"- **NPU Latency:** `{summary['npu_infer_med_ms']} ms` med / `{summary['npu_infer_p95_ms']} ms` P95",
+                f"- **GAP8 STnet vs NPU:** MAE `{summary['gap8_vs_srv_mae_xy_m']} m` | RMSE `{summary['gap8_vs_srv_rmse_xy_m']} m`",
+            ]
+            if wifi_sum is not None:
+                ping_s = wifi_sum.get("ping", {})
+                iw_s = wifi_sum.get("iw", {})
+                tcp_s = wifi_sum.get("tcp", {})
+                nd_s = wifi_sum.get("netdev", {})
+                report_lines.extend([
+                    f"- **Wi-Fi Ping:** med `{ping_s.get('rtt_med_ms')} ms` | P95 `{ping_s.get('rtt_p95_ms')} ms` | loss `{ping_s.get('loss_pct')}%`",
+                    f"- **Wi-Fi Signal / Bitrate:** `{iw_s.get('signal_mean_dbm')} dBm` (min `{iw_s.get('signal_min_dbm')}`) | RX `{iw_s.get('rx_mbps_mean')} Mbps` / TX `{iw_s.get('tx_mbps_mean')} Mbps`",
+                    f"- **Wi-Fi Kernel TCP:** RTT med `{tcp_s.get('rtt_med_ms')} ms` / P95 `{tcp_s.get('rtt_p95_ms')} ms` | retrans `{tcp_s.get('retrans_delta')}`",
+                    f"- **Wi-Fi Drops (Netdev / TXQ):** RX `{nd_s.get('rx_dropped_delta')}` / TX `{nd_s.get('tx_dropped_delta')}` | TXQ `{iw_s.get('txq_drops_delta')}`",
+                ])
+            (out_dir / "session_report.md").write_text("\n".join(report_lines) + "\n", encoding="utf-8")
             print(f"[server] Report saved -> {out_dir / 'session_report.md'}", flush=True)
 
 

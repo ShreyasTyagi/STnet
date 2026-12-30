@@ -14,9 +14,9 @@ from offload.models.stnet import UNIFIED_ARCHS, UnifiedSTNet
 def test_unified_stnet_forward_and_grad(arch: str, tmp_path: Path) -> None:
     model = UnifiedSTNet(arch=arch)
     frame = torch.randint(0, 255, (2, 1, 96, 160), dtype=torch.float32)
-    prior7 = torch.randn(2, 7, dtype=torch.float32)
+    prior6 = torch.randn(2, 6, dtype=torch.float32)
 
-    raw_pose, x, y, q_vals = model.forward_train(frame, prior7)
+    raw_pose, x, y, q_vals = model.forward_train(frame, prior6)
     assert raw_pose.shape == (2, 4)
     assert x.shape == (2,)
     assert y.shape == (2,)
@@ -29,7 +29,7 @@ def test_unified_stnet_forward_and_grad(arch: str, tmp_path: Path) -> None:
 
     model.eval()
     with torch.no_grad():
-        x_inf, y_inf, act = model(frame, prior7)
+        x_inf, y_inf, act = model(frame, prior6)
     assert x_inf.shape == (2,)
     assert y_inf.shape == (2,)
     assert act.shape == (2,)
@@ -39,7 +39,7 @@ def test_unified_stnet_forward_and_grad(arch: str, tmp_path: Path) -> None:
     model.save(ckpt)
     loaded = UnifiedSTNet.load(ckpt)
     with torch.no_grad():
-        lx, ly, lact = loaded(frame, prior7)
+        lx, ly, lact = loaded(frame, prior6)
     assert torch.allclose(x_inf, lx, atol=1e-5)
     assert torch.allclose(y_inf, ly, atol=1e-5)
     assert torch.equal(act, lact)

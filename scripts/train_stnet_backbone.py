@@ -1156,36 +1156,60 @@ def _compute_official_unorm_l1_loss(
     target_5: torch.Tensor,
     raw2: torch.Tensor | None = None,
     consistency_weight: float = 0.30,
+    head_mode: str = "unorm",
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """Official L1 loss on all 4 (x, y, z, phi) + u_norm with optional paired clothing consistency."""
+    """Official L1 loss on all 4 (x, y, z, phi) (+ u_norm when head_mode=='unorm') with optional clothing consistency."""
     x_gt, y_gt, z_gt, phi_gt, u_gt = target_5.unbind(dim=-1)
-    x1 = raw1[:, 0]
-    u1 = raw1[:, 1]
-    y1 = -u1 * x1
-    z1 = raw1[:, 2]
-    phi1 = raw1[:, 3]
+    if head_mode == "unorm":
+        x1 = raw1[:, 0]
+        u1 = raw1[:, 1]
+        y1 = -u1 * x1
+        z1 = raw1[:, 2]
+        phi1 = raw1[:, 3]
 
-    loss_x = F.l1_loss(x1, x_gt)
-    loss_u = F.l1_loss(u1, u_gt)
-    loss_y = F.l1_loss(y1, y_gt)
-    loss_z = F.l1_loss(z1, z_gt)
-    loss_phi = F.l1_loss(phi1, phi_gt)
-    loss_sup = loss_x + loss_u + loss_y + loss_z + loss_phi
+        loss_x = F.l1_loss(x1, x_gt)
+        loss_u = F.l1_loss(u1, u_gt)
+        loss_y = F.l1_loss(y1, y_gt)
+        loss_z = F.l1_loss(z1, z_gt)
+        loss_phi = F.l1_loss(phi1, phi_gt)
+        loss_sup = loss_x + loss_u + loss_y + loss_z + loss_phi
 
-    loss_cons = torch.zeros((), device=raw1.device, dtype=raw1.dtype)
-    if raw2 is not None and consistency_weight > 0.0:
-        x2 = raw2[:, 0]
-        u2 = raw2[:, 1]
-        y2 = -u2 * x2
-        z2 = raw2[:, 2]
-        phi2 = raw2[:, 3]
-        loss_cons = float(consistency_weight) * (
-            F.l1_loss(x2, x1)
-            + F.l1_loss(u2, u1)
-            + F.l1_loss(y2, y1)
-            + F.l1_loss(z2, z1)
-            + F.l1_loss(phi2, phi1)
-        )
+        loss_cons = torch.zeros((), device=raw1.device, dtype=raw1.dtype)
+        if raw2 is not None and consistency_weight > 0.0:
+            x2 = raw2[:, 0]
+            u2 = raw2[:, 1]
+            y2 = -u2 * x2
+            z2 = raw2[:, 2]
+            phi2 = raw2[:, 3]
+            loss_cons = float(consistency_weight) * (
+                F.l1_loss(x2, x1)
+                + F.l1_loss(u2, u1)
+                + F.l1_loss(y2, y1)
+                + F.l1_loss(z2, z1)
+                + F.l1_loss(phi2, phi1)
+            )
+    elif head_mode == "direct":
+        x1 = raw1[:, 0]
+        y1 = raw1[:, 1]
+        z1 = raw1[:, 2]
+        phi1 = raw1[:, 3]
+
+        loss_sup = F.l1_loss(x1, x_gt) + F.l1_loss(y1, y_gt) + F.l1_loss(z1, z_gt) + F.l1_loss(phi1, phi_gt)
+
+        loss_cons = torch.zeros((), device=raw1.device, dtype=raw1.dtype)
+        if raw2 is not None and consistency_weight > 0.0:
+            x2 = raw2[:, 0]
+            y2 = raw2[:, 1]
+            z2 = raw2[:, 2]
+            phi2 = raw2[:, 3]
+            loss_cons = float(consistency_weight) * (
+                F.l1_loss(x2, x1)
+                + F.l1_loss(y2, y1)
+                + F.l1_loss(z2, z1)
+                + F.l1_loss(phi2, phi1)
+            )
+    else:
+        raise ValueError(f"Unsupported head_mode for fresh-official: {head_mode}")
 
     total = loss_sup + loss_cons
     return total, {
@@ -1199,8 +1223,9 @@ def _evaluate_fresh_official(
     model: STnetBackbone,
     loader: DataLoader,
     device: torch.device,
+    head_mode: str = "unorm",
 ) -> dict[str, float]:
-    """Evaluate FP32 unorm STnetBackbone returning RMSE, MAE, and Pearson correlations."""
+    """Evaluate FP32 STnetBackbone returning RMSE, MAE, and Pearson correlations."""
     was_training = model.training
     model.eval()
     px_l, py_l, pz_l, pphi_l, tgt_l = [], [], [], [], []
@@ -1213,11 +1238,13 @@ def _evaluate_fresh_official(
                 bx = bx.to(device, memory_format=torch.channels_last)
                 by_5 = by_5.to(device)
                 raw = model(bx)
-                loss, _ = _compute_official_unorm_l1_loss(raw, by_5, raw2=None, consistency_weight=0.0)
+                loss, _ = _compute_official_unorm_l1_loss(
+                    raw, by_5, raw2=None, consistency_weight=0.0, head_mode=head_mode
+                )
                 bs = int(bx.shape[0])
                 loss_sum += float(loss.item()) * bs
                 total_n += bs
-                px, py, pz, pphi = decode_pose_outputs(raw, head_mode="unorm")
+                px, py, pz, pphi = decode_pose_outputs(raw, head_mode=head_mode)
                 px_l.append(px.cpu().numpy())
                 py_l.append(py.cpu().numpy())
                 pz_l.append(pz.cpu().numpy())
@@ -1253,9 +1280,12 @@ def _evaluate_fresh_official(
 
 
 def _run_fresh_official(args: argparse.Namespace) -> None:
-    """Step 2: Train fresh random-init 160x32 unorm STnetBackbone on official MoCap GT with clothing invariance."""
+    """Step 2: Train fresh random-init 160x32 STnetBackbone on official MoCap GT with clothing invariance."""
     if not args.idsia_pickle:
         raise SystemExit("--fresh-official requires --idsia-pickle")
+    head_mode = str(args.head_mode)
+    if head_mode not in ("unorm", "direct"):
+        raise ValueError(f"Unsupported head_mode for fresh-official: {head_mode}")
     _set_seed(args.seed)
     torch.set_num_threads(int(args.threads))
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -1316,7 +1346,7 @@ def _run_fresh_official(args: argparse.Namespace) -> None:
         strangers_loader = DataLoader(st_ds, batch_size=int(args.batch_size), shuffle=False, num_workers=0)
         print(f"[fresh-official] Held-out Strangers test: {len(st_clip.images)} rows", flush=True)
 
-    model = STnetBackbone.from_config("160x32", head_mode="unorm", dropout=float(args.dropout)).to(
+    model = STnetBackbone.from_config("160x32", head_mode=head_mode, dropout=float(args.dropout)).to(
         device, memory_format=torch.channels_last
     )
     opt = torch.optim.Adam(model.parameters(), lr=float(args.lr))
@@ -1348,7 +1378,7 @@ def _run_fresh_official(args: argparse.Namespace) -> None:
             raw_both = model(bx)
             raw1, raw2 = raw_both[:bs], raw_both[bs:]
             loss, stats = _compute_official_unorm_l1_loss(
-                raw1, by_5, raw2=raw2, consistency_weight=float(args.consistency_weight)
+                raw1, by_5, raw2=raw2, consistency_weight=float(args.consistency_weight), head_mode=head_mode
             )
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
@@ -1358,7 +1388,7 @@ def _run_fresh_official(args: argparse.Namespace) -> None:
             tr_cons_sum += stats["loss_cons"] * bs
             n_seen += bs
 
-        val_m = _evaluate_fresh_official(model, val_loader, device)
+        val_m = _evaluate_fresh_official(model, val_loader, device, head_mode=head_mode)
         dt_s = _time.perf_counter() - t0
         rec = {
             "epoch": epoch,
@@ -1389,7 +1419,7 @@ def _run_fresh_official(args: argparse.Namespace) -> None:
                 {
                     "model_state_dict": best_state,
                     "config_name": "160x32",
-                    "head_mode": "unorm",
+                    "head_mode": head_mode,
                     "best_epoch": best_epoch,
                     "val_metrics": _sanitize_json(best_val_metrics),
                 },
@@ -1404,13 +1434,17 @@ def _run_fresh_official(args: argparse.Namespace) -> None:
 
     assert best_state is not None
     model.load_state_dict(best_state)
-    final_val = _evaluate_fresh_official(model, val_loader, device)
-    strangers_m = _evaluate_fresh_official(model, strangers_loader, device) if strangers_loader is not None else None
+    final_val = _evaluate_fresh_official(model, val_loader, device, head_mode=head_mode)
+    strangers_m = (
+        _evaluate_fresh_official(model, strangers_loader, device, head_mode=head_mode)
+        if strangers_loader is not None
+        else None
+    )
 
     payload = {
         "model_state_dict": best_state,
         "config_name": "160x32",
-        "head_mode": "unorm",
+        "head_mode": head_mode,
         "best_epoch": int(best_epoch),
         "val_metrics": _sanitize_json(final_val),
         "strangers_metrics": _sanitize_json(strangers_m) if strangers_m is not None else None,

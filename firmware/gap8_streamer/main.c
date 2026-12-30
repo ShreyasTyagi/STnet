@@ -3,8 +3,9 @@
  *
  * Hard real-time 30 Hz camera -> STnet -> kalman 2 -> UART1 (!INF) loop NEVER
  * waits on Wi-Fi or CPX SPI. Offloads are fire-and-forget via a single 25.7 KB
- * L2 staging buffer; server pose replies return over Crazyradio -> STM32 ->
- * UART1 (!SRV, CRC32-protected) while keeping NINA firmware 100% unmodified.
+ * L2 staging buffer; server pose replies return over Wi-Fi CPX (25 B
+ * offboard_buffer_t, STREAMER_TYPE_INFERENCE) while keeping NINA and STM32
+ * binaries unmodified (UART1 !SRV remains as a fallback).
  */
 
 #include "config.h"
@@ -55,6 +56,9 @@ static PI_L2 inference_stamped_msg_t latest_inference;
 static streamer_frame_t offload_staging;
 static PI_FC_L1 volatile bool offload_tx_busy = false;
 static pi_task_t offload_done_task;
+
+static PI_FC_L1 co_fn_ctx_t streamer_rx_ctx;
+CO_FN_DECLARE(streamer_rx_task);
 
 #ifdef NETWORK_ONBOARD_INFERENCE
 static PI_FC_L1 volatile bool uart_tx_busy = false;
@@ -214,6 +218,43 @@ CO_FN_BEGIN(camera_callback, frame_t *, camera_frame)
 }
 CO_FN_END()
 
+CO_FN_BEGIN(streamer_rx_task, void *, arg)
+{
+    (void)arg;
+    static PI_L2    offboard_buffer_t offboard_buffer;
+    static PI_FC_L1 streamer_buffer_t offboard_buffer_rx;
+    static PI_FC_L1 co_event_t done_task;
+
+    while (true) {
+        streamer_buffer_init(&offboard_buffer_rx, &offboard_buffer, sizeof(offboard_buffer));
+        streamer_receive_buffer_async(&streamer, &offboard_buffer_rx, co_event_init(&done_task));
+        CO_WAIT(&done_task);
+
+        if (offboard_buffer_rx.type != STREAMER_TYPE_INFERENCE) {
+            VERBOSE_PRINT("discarded streamer buffer type %d (expected %d)\n", offboard_buffer_rx.type, STREAMER_TYPE_INFERENCE);
+            continue;
+        }
+
+#ifdef USE_STNET_RUNTIME
+        uint32_t now_us = time_get_us();
+        uint32_t fid = (uint32_t)offboard_buffer.stats.reply_frame_id;
+        if (offboard_buffer.inference_stamped.stm32_timestamp != 0U) {
+            stnet_on_server_pose(
+                fid,
+                offboard_buffer.inference_stamped.x,
+                offboard_buffer.inference_stamped.y,
+                now_us
+            );
+        } else {
+            stnet_on_server_miss(fid, now_us);
+        }
+#endif
+
+        streamer_stats_frame_completed(&streamer, &offboard_buffer.stats);
+    }
+}
+CO_FN_END()
+
 CO_FN_BEGIN(uart_callback, uart_msg_t *, message)
 {
     if (memcmp(message->header, UART_STATE_MSG_HEADER, UART_HEADER_LENGTH) == 0) {
@@ -288,6 +329,7 @@ static void main_task(void) {
     uart_protocol_start(&uart_protocol);
     camera_start(&camera);
     cpx_start(&cpx);
+    co_fn_push_start(&streamer_rx_ctx, streamer_rx_task, NULL, NULL);
 
     while (true) {
         pi_yield();

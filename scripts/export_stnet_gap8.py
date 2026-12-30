@@ -131,7 +131,6 @@ typedef struct {
     uint32_t pending_frame_id;
     uint32_t pending_start_us;
     uint32_t last_offload_us;
-    float last_rtt_s;
 } stnet_state_t;
 
 static stnet_state_t g_stnet;
@@ -205,17 +204,16 @@ static inline void stnet_kf1d_update(stnet_kf1d_t *k, float meas, float r_xx) {
 
 static inline void stnet_init(void) {
     memset(&g_stnet, 0, sizeof(g_stnet));
-    g_stnet.last_rtt_s = 0.030f;
 }
 
-static inline int stnet_eval_policy(const float *state9) {
+static inline int stnet_eval_policy(const float *state8) {
     static float in_vec[STNET_POL_IN_DIM];
     static float h1[STNET_POL_H1_DIM];
     static float h2[STNET_POL_H2_DIM];
     static float q[STNET_POL_OUT_DIM];
     stnet_compute_vis_feat();
 
-    for (int i = 0; i < STNET_STATE_DIM; ++i) in_vec[i] = state9[i];
+    for (int i = 0; i < STNET_STATE_DIM; ++i) in_vec[i] = state8[i];
     for (int i = 0; i < STNET_VIS_DIM; ++i) in_vec[STNET_STATE_DIM + i] = stnet_vis_feat[i];
 
     for (int o = 0; o < STNET_POL_H1_DIM; ++o) {
@@ -240,12 +238,9 @@ static inline int stnet_eval_policy(const float *state9) {
 }
 
 static inline void stnet_on_server_miss(uint32_t src_frame_id, uint32_t now_us) {
+    (void)now_us;
     if (!g_stnet.initialized) return;
     if (g_stnet.busy && (src_frame_id & 0xFFU) == (g_stnet.pending_frame_id & 0xFFU)) {
-        float rtt_s = (float)(uint32_t)(now_us - g_stnet.pending_start_us) * 1e-6f;
-        if (rtt_s < 0.0f) rtt_s = 0.0f;
-        if (rtt_s > 0.5f) rtt_s = 0.5f;
-        g_stnet.last_rtt_s = rtt_s;
         g_stnet.busy = false;
     }
 }
@@ -254,10 +249,6 @@ static inline void stnet_on_server_pose(uint32_t src_frame_id, float srv_x, floa
     if (!g_stnet.initialized) return;
     const uint32_t fid = src_frame_id & 0xFFU;
     if (g_stnet.busy && fid == (g_stnet.pending_frame_id & 0xFFU)) {
-        float rtt_s = (float)(uint32_t)(now_us - g_stnet.pending_start_us) * 1e-6f;
-        if (rtt_s < 0.0f) rtt_s = 0.0f;
-        if (rtt_s > 0.5f) rtt_s = 0.5f;
-        g_stnet.last_rtt_s = rtt_s;
         g_stnet.busy = false;
     }
     if (!(srv_x == srv_x) || !(srv_y == srv_y) ||
@@ -343,23 +334,21 @@ static inline void stnet_step(
 
     if (g_stnet.busy && (uint32_t)(now_us - g_stnet.pending_start_us) > 500000U) {
         g_stnet.busy = false;
-        g_stnet.last_rtt_s = 0.50f;
     }
 
     float age_s = (float)(uint32_t)(now_us - g_stnet.last_offload_us) * 1e-6f;
     if (age_s < 0.0f) age_s = 0.0f;
     if (age_s > 2.0f) age_s = 2.0f;
 
-    float state9[9] = {
+    float state8[8] = {
         x, y,
         x - g_stnet.prev_x, y - g_stnet.prev_y,
         g_stnet.x.x - x, g_stnet.y.x - y,
         age_s,
-        g_stnet.busy ? 1.0f : 0.0f,
-        g_stnet.last_rtt_s
+        g_stnet.busy ? 1.0f : 0.0f
     };
 
-    int action = stnet_eval_policy(state9);
+    int action = stnet_eval_policy(state8);
 
     stnet_kf1d_predict(&g_stnet.x, dt);
     stnet_kf1d_predict(&g_stnet.y, dt);

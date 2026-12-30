@@ -1,4 +1,4 @@
-"""Tests for unidirectional CPX offload + Crazyradio AppChannel !SRV wire protocol."""
+"""Tests for bidirectional Wi-Fi CPX reply and fallback AppChannel !SRV wire protocol."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from aideck_cpx_streamer.cpx.cpx import CPXFunction, CPXHeader, CPXTarget
+from aideck_cpx_streamer.cpx.streamer import OffboardBuffer, StreamerMetadata, StreamerType
 from aideck_cpx_streamer.cpx.transport.tcp import CPX_TCP_MTU, TCPHeader
 
 from offload.geometry import compute_frame_markers, default_himax_intrinsics, project_cf_to_pixel
@@ -24,8 +25,15 @@ from scripts.run_offload_dashboard import (
     SRV_APPCHANNEL_FMT,
     iter_cpx_tcp_packets,
     pack_srv_appchannel_pkt,
+    pack_wifi_offboard_reply,
+    send_wifi_server_pose,
 )
-from scripts.run_offload_server_dashboard import _draw_dashboard, _pack_srv_appchannel_pkt
+from scripts.run_offload_server_dashboard import (
+    _draw_dashboard,
+    _pack_srv_appchannel_pkt,
+    pack_wifi_offboard_reply as pack_wifi_offboard_reply_srv,
+    send_wifi_server_pose as send_wifi_server_pose_srv,
+)
 
 
 def test_pack_srv_appchannel_pkt_format_and_size() -> None:
@@ -53,11 +61,66 @@ def test_pack_srv_appchannel_pkt_wraparound_and_miss_zeroes() -> None:
     assert y == 0.0
 
 
-def test_dashboards_never_send_cpx_replies() -> None:
+def test_dashboards_use_wifi_cpx_replies_and_gap8_bidi() -> None:
     for rel in ("scripts/run_offload_dashboard.py", "scripts/run_offload_server_dashboard.py"):
-        src = Path(rel).read_text(encoding="utf-8")
-        assert ".send_reply(" not in src, f"{rel} must not call client.send_reply"
-        assert "udp_send=False" in src, f"{rel} must pass udp_send=False"
+        src = (ROOT / rel).read_text(encoding="utf-8")
+        assert "send_wifi_server_pose(" in src, f"{rel} must call send_wifi_server_pose"
+        assert "appchannel.send_packet" not in src, f"{rel} must not call appchannel.send_packet"
+        assert "udp_send=args.udp_send" in src, f"{rel} must pass udp_send=args.udp_send"
+
+    cfg = (ROOT / "firmware/gap8_streamer/config.h").read_text(encoding="utf-8")
+    assert "#define CPX_SPI_BIDIRECTIONAL" in cfg
+
+    main_c = (ROOT / "firmware/gap8_streamer/main.c").read_text(encoding="utf-8")
+    assert "streamer_rx_task" in main_c
+    assert "stnet_on_server_pose(" in main_c
+    assert "stnet_on_server_miss(" in main_c
+
+
+def test_pack_wifi_offboard_reply_wire_format_and_detected_sentinel() -> None:
+    assert ctypes.sizeof(OffboardBuffer) == 25
+
+    meta_zero_ts = StreamerMetadata()
+    meta_zero_ts.frame_timestamp = 123456
+    meta_zero_ts.frame_id = 255
+    meta_zero_ts.state.timestamp = 0
+
+    reply = pack_wifi_offboard_reply(meta_zero_ts, True, 1.5, -0.25, 0.3, 0.1)
+    assert bytes(reply) == bytes(pack_wifi_offboard_reply_srv(meta_zero_ts, True, 1.5, -0.25, 0.3, 0.1))
+    raw = bytes(reply)
+    assert len(raw) == 25
+    frame_ts, fid, stm_ts, x, y, z, phi = struct.unpack("<IBIffff", raw)
+    assert frame_ts == 123456
+    assert fid == 255
+    assert stm_ts == 1
+    assert abs(x - 1.5) < 1e-6
+    assert abs(y - (-0.25)) < 1e-6
+    assert abs(z - 0.3) < 1e-6
+    assert abs(phi - 0.1) < 1e-6
+
+    meta_ts = StreamerMetadata()
+    meta_ts.frame_timestamp = 654321
+    meta_ts.frame_id = 7
+    meta_ts.state.timestamp = 4242
+    reply_ts = pack_wifi_offboard_reply(meta_ts, True, 2.0, 0.5)
+    assert struct.unpack("<IBIffff", bytes(reply_ts))[2] == 4242
+
+    reply_miss = pack_wifi_offboard_reply(meta_ts, False, 9.9, -4.2, 1.0, 0.5)
+    assert struct.unpack("<IBIffff", bytes(reply_miss)) == (654321, 7, 0, 0.0, 0.0, 0.0, 0.0)
+
+    class _FakeClient:
+        def __init__(self) -> None:
+            self.sent: list[tuple[StreamerType, bytes]] = []
+            self.replies_sent = False
+
+        def send_buffer(self, buf_type: StreamerType, buf: OffboardBuffer) -> None:
+            self.sent.append((buf_type, bytes(buf)))
+
+    for sender in (send_wifi_server_pose, send_wifi_server_pose_srv):
+        fake = _FakeClient()
+        assert sender(fake, meta_zero_ts, True, 1.5, -0.25, 0.3, 0.1) is True
+        assert fake.replies_sent is True
+        assert fake.sent == [(StreamerType.INFERENCE, raw)]
 
 
 def _make_tcp_frame(payload: bytes) -> bytes:
@@ -219,3 +282,29 @@ def test_draw_dashboard_marks_server_and_online_without_mutating_input() -> None
 def test_web_dashboard_html_contains_marker_overlays() -> None:
     for token in ("frameOverlay", "radarCanvas", "ONLINE", "SERVER"):
         assert token in DASHBOARD_HTML, f"DASHBOARD_HTML missing {token}"
+
+
+def test_web_dashboard_wifi_metrics_wiring() -> None:
+    from scripts.run_offload_dashboard import DashboardState, _fmt_wifi_cell, _wifi_float_or_none
+
+    for token in ("wifiPing", "wifiSig", "wifiRate", "wifiTcpRtt"):
+        assert token in DASHBOARD_HTML, f"DASHBOARD_HTML missing {token}"
+
+    st = DashboardState()
+    for key in (
+        "wifi_rtt_ms",
+        "wifi_ping_ms",
+        "wifi_ping_jitter_ms",
+        "wifi_signal_dbm",
+        "wifi_rx_mbps",
+        "wifi_tx_mbps",
+        "wifi_tcp_rtt_ms",
+        "wifi_tcp_retrans",
+    ):
+        assert key in st.offload
+
+    assert _fmt_wifi_cell(None) == ""
+    assert _fmt_wifi_cell(float("nan")) == ""
+    assert _fmt_wifi_cell(12.34567) == "12.3457"
+    assert _wifi_float_or_none({"wifi_ping_rtt_ms": float("nan")}, "wifi_ping_rtt_ms") is None
+    assert _wifi_float_or_none({"wifi_ping_rtt_ms": 8.5}, "wifi_ping_rtt_ms") == 8.5

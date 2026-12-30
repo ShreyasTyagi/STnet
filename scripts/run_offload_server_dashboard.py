@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Live laptop NPU offload server + OpenCV dashboard for STnet on GAP8 AI-deck.
 
-Unidirectional CPX TCP receive (udp_send=False — never sends CPX replies to NINA).
-Optionally returns 12-byte (frame_id, detected, srv_x, srv_y) over Crazyradio PA
-AppChannel when --radio-uri is specified.
+Bidirectional CPX over Wi-Fi (draining TCP receive; 25-byte OffboardBuffer
+STREAMER_TYPE_INFERENCE replies over UDP by default or TCP with --no-udp-send).
+Zero changes to NINA or STM32 binaries.
 """
 
 from __future__ import annotations
@@ -11,16 +11,21 @@ from __future__ import annotations
 import argparse
 from collections import deque
 import csv
+import ctypes
 import json
 import math
 from pathlib import Path
 import struct
 import time
-from typing import Optional
+import types
+from typing import Any, Iterator, Optional
 
 import cv2
 import numpy as np
 from aideck_cpx_streamer.cpx import StreamerClient
+from aideck_cpx_streamer.cpx.cpx import CPXPacket
+from aideck_cpx_streamer.cpx.streamer import OffboardBuffer, StreamerType
+from aideck_cpx_streamer.cpx.transport.tcp import CPX_TCP_MTU, TCPHeader
 
 from offload.geometry import compute_frame_markers, default_himax_intrinsics
 from offload.models.metrabs_ov_runner import MetrabsOvRunner
@@ -34,6 +39,108 @@ def _pack_srv_appchannel_pkt(frame_id: int, detected: bool, srv_x: float, srv_y:
     x = float(srv_x) if det else 0.0
     y = float(srv_y) if det else 0.0
     return struct.pack(SRV_APPCHANNEL_FMT, int(frame_id) & 0xFF, det, 0, x, y)
+
+
+def pack_wifi_offboard_reply(
+    metadata: Any,
+    detected: bool,
+    srv_x: float,
+    srv_y: float,
+    srv_z: float = 0.0,
+    srv_phi: float = 0.0,
+) -> OffboardBuffer:
+    """Pack 25-byte Wi-Fi CPX OffboardBuffer matching GAP8 offboard_buffer_t (<IBIffff)."""
+    reply = OffboardBuffer()
+    reply.stats.reply_frame_timestamp = int(metadata.frame_timestamp) & 0xFFFFFFFF
+    reply.stats.reply_frame_id = int(metadata.frame_id) & 0xFF
+    if detected:
+        # Non-zero sentinel prevents dropping valid detections before STM32 !STA arrives.
+        reply.inference_stamped.stm32_timestamp = (int(metadata.state.timestamp) & 0xFFFFFFFF) or 1
+        reply.inference_stamped.x = float(srv_x)
+        reply.inference_stamped.y = float(srv_y)
+        reply.inference_stamped.z = float(srv_z)
+        reply.inference_stamped.phi = float(srv_phi)
+    else:
+        reply.inference_stamped.stm32_timestamp = 0
+        reply.inference_stamped.x = 0.0
+        reply.inference_stamped.y = 0.0
+        reply.inference_stamped.z = 0.0
+        reply.inference_stamped.phi = 0.0
+    return reply
+
+
+def send_wifi_server_pose(
+    client: StreamerClient,
+    metadata: Any,
+    detected: bool,
+    srv_x: float,
+    srv_y: float,
+    srv_z: float = 0.0,
+    srv_phi: float = 0.0,
+) -> bool:
+    """Send 25-byte pose reply over Wi-Fi CPX (STREAMER_TYPE_INFERENCE)."""
+    reply = pack_wifi_offboard_reply(metadata, detected, srv_x, srv_y, srv_z, srv_phi)
+    try:
+        client.send_buffer(StreamerType.INFERENCE, reply)
+        client.replies_sent = True
+        return True
+    except OSError as exc:
+        print(f"[cpx] Wi-Fi reply send failed: {exc}", flush=True)
+        return False
+
+
+def _iter_cpx_tcp_packets(
+    stream_iter: Iterator[tuple[bool, bytes]],
+    on_oversize: Any = None,
+) -> Iterator[tuple[bool, Optional[CPXPacket]]]:
+    header_size = ctypes.sizeof(TCPHeader)
+    buf = bytearray()
+    tcp_header: Optional[TCPHeader] = None
+
+    for reset, chunk in stream_iter:
+        if reset:
+            buf.clear()
+            tcp_header = None
+            yield True, None
+            continue
+
+        buf.extend(chunk)
+        while True:
+            if tcp_header is None:
+                if len(buf) < header_size:
+                    break
+                tcp_header = TCPHeader.from_buffer_copy(buf)
+                del buf[:header_size]
+
+            expected_length = tcp_header.length
+            if expected_length > CPX_TCP_MTU:
+                if on_oversize is not None:
+                    on_oversize(expected_length)
+                return
+
+            if len(buf) < expected_length:
+                break
+
+            payload = bytes(buf[:expected_length])
+            del buf[:expected_length]
+            packet = CPXPacket(tcp_header.cpx, payload)
+            tcp_header = None
+            yield False, packet
+
+
+def _install_draining_tcp_receive(client: StreamerClient) -> None:
+    tcp_transport = client.cpx.transport.tcp_transport
+
+    def _on_oversize(expected_length: int) -> None:
+        tcp_transport.log(
+            f"Length ({expected_length}) in TCP header is over the supported maximum ({CPX_TCP_MTU}), resetting"
+        )
+        tcp_transport.disconnect()
+
+    def _draining_receive(self) -> Iterator[tuple[bool, Optional[CPXPacket]]]:
+        return _iter_cpx_tcp_packets(self._receive_stream(), on_oversize=_on_oversize)
+
+    tcp_transport.receive = types.MethodType(_draining_receive, tcp_transport)
 
 
 def _project_pt(K: np.ndarray, xyz_cf: tuple[float, float, float]) -> Optional[tuple[int, int]]:
@@ -278,10 +385,9 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--host", default="aideck.local", help="AI-deck hostname or IP (default: aideck.local)")
     ap.add_argument("--port", type=int, default=5000, help="CPX TCP port (default: 5000)")
-    ap.add_argument("--radio-uri", default=None, help="Optional Crazyradio URI to return !SRV poses over AppChannel")
     ap.add_argument("--ov-device", default="NPU", choices=["NPU", "GPU", "CPU"], help="OpenVINO device (default: NPU)")
     ap.add_argument("--model-path", default="models/metrabs_mob3l_y4t_ov")
-    ap.add_argument("--no-udp-send", action="store_false", dest="udp_send", help="Deprecated no-op (CPX replies disabled)")
+    ap.add_argument("--no-udp-send", action="store_false", dest="udp_send", default=True, help="Send Wi-Fi replies over TCP instead of UDP (default: UDP)")
     ap.add_argument("--no-gui", action="store_true", help="Disable OpenCV window (headless terminal mode)")
     ap.add_argument(
         "--log-dir",
@@ -290,18 +396,6 @@ def main() -> None:
     )
     ap.add_argument("--no-log", action="store_true", help="Disable saving session logs/report")
     args = ap.parse_args()
-
-    scf_ctx = None
-    scf = None
-    if args.radio_uri:
-        import cflib.crtp
-        from cflib.crazyflie import Crazyflie
-        from cflib.crazyflie.syncCrazyflie import SyncCrazyflie
-
-        cflib.crtp.init_drivers(enable_debug_driver=False)
-        scf_ctx = SyncCrazyflie(args.radio_uri, cf=Crazyflie(rw_cache="/tmp/cfcache"))
-        scf = scf_ctx.__enter__()
-        print(f"[radio] Connected to {args.radio_uri} (AppChannel !SRV return enabled)", flush=True)
 
     K = default_himax_intrinsics(160, 160)
     dist = np.array([-0.088, 0.0, 0.0, 0.0], dtype=np.float32)
@@ -313,7 +407,7 @@ def main() -> None:
         distortion_coeffs=dist,
         warmup=True,
     )
-    print(f"[server] Connecting to {args.host}:{args.port} (unidirectional CPX, udp_send=False)...", flush=True)
+    print(f"[server] Connecting to {args.host}:{args.port} (udp_send={args.udp_send})...", flush=True)
 
     out_dir: Optional[Path] = None
     log_writer = None
@@ -327,12 +421,15 @@ def main() -> None:
         log_writer = csv.writer(log_file)
         log_writer.writerow(["count", "frame_id", "host_ts", "gap8_x", "gap8_y", "srv_detected", "srv_x", "srv_y", "srv_z", "srv_phi", "infer_ms"])
 
-    client = StreamerClient(print, args.host, args.port, udp_send=False)
+    client = StreamerClient(print, args.host, args.port, udp_send=args.udp_send)
+    _install_draining_tcp_receive(client)
     prev_xy: Optional[tuple[float, float]] = None
     onboard_trail: deque[tuple[float, float]] = deque(maxlen=40)
     srv_trail: deque[tuple[float, float]] = deque(maxlen=40)
     rx_times: deque[float] = deque(maxlen=30)
     infer_ms_all: list[float] = []
+    wifi_rtt_ms_all: list[float] = []
+    wifi_replies_sent = 0
     det_count = 0
     xy_errs: list[float] = []
     t_session_start = time.time()
@@ -364,13 +461,19 @@ def main() -> None:
                 prev_xy = (pred.x, pred.y)
                 srv_trail.append((pred.x, pred.y))
 
-            if scf is not None:
-                try:
-                    scf.cf.appchannel.send_packet(
-                        _pack_srv_appchannel_pkt(fid, bool(pred.detected), pred.x, pred.y)
-                    )
-                except Exception as exc:
-                    print(f"[radio] appchannel send failed: {exc}", flush=True)
+            if send_wifi_server_pose(
+                client,
+                metadata,
+                bool(pred.detected),
+                pred.x,
+                pred.y,
+                pred.z,
+                pred.phi,
+            ):
+                wifi_replies_sent += 1
+            reply_frame_ts = int(metadata.reply_frame_timestamp)
+            if reply_frame_ts != 0:
+                wifi_rtt_ms_all.append(((int(metadata.reply_recv_timestamp) - reply_frame_ts) & 0xFFFFFFFF) / 1000.0)
 
             gx = float(metadata.inference.x)
             gy = float(metadata.inference.y)
@@ -432,8 +535,6 @@ def main() -> None:
         pass
     finally:
         client.shutdown()
-        if scf_ctx is not None:
-            scf_ctx.__exit__(None, None, None)
         if log_file is not None:
             log_file.close()
         if not args.no_gui:
@@ -452,6 +553,8 @@ def main() -> None:
                 "frames_kept_onboard": kept_onboard,
                 "offload_pct": round(100.0 * count / total_frames, 2),
                 "avg_offload_hz": round(count / dur_s, 2),
+                "wifi_replies_sent": wifi_replies_sent,
+                "wifi_rtt_med_ms": round(float(np.median(wifi_rtt_ms_all)), 2) if wifi_rtt_ms_all else None,
                 "server_detected_frames": det_count,
                 "server_detection_pct": round(100.0 * det_count / count, 2),
                 "npu_infer_med_ms": round(float(np.median(lat_arr)), 2),
@@ -467,6 +570,8 @@ def main() -> None:
                 f"- **Total Camera Frames:** `{total_frames}`\n"
                 f"- **Frames Offloaded:** `{count} / {total_frames}` (`{summary['offload_pct']}%`, `{summary['avg_offload_hz']} Hz` avg)\n"
                 f"- **Frames Kept Onboard:** `{kept_onboard} / {total_frames}` (`{round(100.0 - summary['offload_pct'], 2)}%`)\n"
+                f"- **Wi-Fi Replies Sent:** `{wifi_replies_sent}`\n"
+                f"- **Wi-Fi RTT (med):** `{summary['wifi_rtt_med_ms']} ms`\n"
                 f"- **Server Detections:** `{det_count}/{count}` (`{summary['server_detection_pct']}%`)\n"
                 f"- **NPU Inference Latency:** `{summary['npu_infer_med_ms']} ms` med / `{summary['npu_infer_p95_ms']} ms` P95\n"
                 f"- **GAP8 STnet vs Server NPU (on offloaded frames):** MAE `{summary['gap8_vs_srv_mae_xy_m']} m` | RMSE `{summary['gap8_vs_srv_rmse_xy_m']} m`\n"

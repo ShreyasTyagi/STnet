@@ -1,17 +1,16 @@
 /*
- * tracking_min3d.c — Modern crazyflie-firmware (9ea01cd) single-task tracker
- * and GAP8 UART1 / Crazyradio AppChannel bridge.
+ * tracking_min3d.c — Modern crazyflie-firmware (9ea01cd) bare-minimum tracker
+ * and GAP8 UART1 bridge (Wi-Fi reply architecture).
  *
  * Built directly on ShreyasTyagi/Person-Tracking-On-Crazyflie's verified
  * app_trackmin controller (50 Hz loop, EMA alpha, hard velocity/yaw clamps,
  * fixed hoverZ; inf_z logged only), plus:
  *   - Non-blocking sliding-window UART1 RX parser for GAP8 24 B !INF packets
  *     ("\x90\x19\x08\x32" + stm32_timestamp, x, y, z, phi).
- *   - Single serialized UART1 DMA TX slot per 20 ms tick from DMA-safe SRAM:
- *       * Priority: forward latest 12 B Crazyradio AppChannel pose as 20 B !SRV + CRC32.
- *       * Otherwise every 2nd tick (25 Hz): send 40 B !STA from stateEstimateZ.* + CRC32.
+ *   - Exact 20 Hz (50 ms) UART1 DMA TX of 40 B !STA from stateEstimateZ.* + CRC32.
+ *   - Safe AI-deck GAP8/ESP32 reset guard on DECK_GPIO_IO4 (replaces aideck.c).
  *
- * Zero extra FreeRTOS tasks, zero consolePutchar flood, zero NINA config changes.
+ * Zero CPX tasks, no AppChannel !SRV bridge, zero consolePutchar flood.
  */
 
 #include <math.h>
@@ -23,10 +22,10 @@
 #include "task.h"
 
 #include "app.h"
-#include "app_channel.h"
 #include "commander.h"
 #include "crc32.h"
 #include "debug.h"
+#include "deck.h"
 #include "log.h"
 #include "param.h"
 #include "uart1.h"
@@ -36,6 +35,8 @@
 #define LOOP_MS            20U
 #define DT                 (0.02f)
 #define LOOP_TICKS         M2T(LOOP_MS)
+#define STA_PERIOD_MS      50U
+#define STA_PERIOD_TICKS   M2T(STA_PERIOD_MS)
 #define STALE_TICKS        M2T(250U)
 #define TAKEOFF_DZ         (0.40f * DT)
 #define LAND_DZ            (0.40f * DT)
@@ -60,24 +61,6 @@ typedef struct {
 } __attribute__((packed)) inf_uart_pkt_t;
 
 typedef struct {
-  uint16_t frame_id;
-  uint8_t  detected;
-  uint8_t  reserved;
-  float    srv_x;
-  float    srv_y;
-} __attribute__((packed)) srv_app_pkt_t;
-
-typedef struct {
-  uint8_t  header[4];
-  uint16_t frame_id;
-  uint8_t  detected;
-  uint8_t  reserved;
-  float    srv_x;
-  float    srv_y;
-  uint32_t checksum;
-} __attribute__((packed)) srv_uart_msg_t;
-
-typedef struct {
   uint8_t  header[4];
   uint32_t timestamp;
   int16_t  x;
@@ -97,8 +80,6 @@ typedef struct {
 } __attribute__((packed)) sta_uart_msg_t;
 
 _Static_assert(sizeof(inf_uart_pkt_t) == 24, "inf_uart_pkt_t must be 24 bytes");
-_Static_assert(sizeof(srv_app_pkt_t) == 12, "srv_app_pkt_t must be 12 bytes");
-_Static_assert(sizeof(srv_uart_msg_t) == 20, "srv_uart_msg_t must be 20 bytes");
 _Static_assert(sizeof(sta_uart_msg_t) == 40, "sta_uart_msg_t must be 40 bytes");
 
 /* ================================================================== */
@@ -150,7 +131,6 @@ static float    lZTgt     = 0.0f;
 /* ================================================================== */
 
 static setpoint_t g_sp;
-static srv_uart_msg_t g_srv_msg __attribute__((aligned(4)));
 static sta_uart_msg_t g_sta_msg __attribute__((aligned(4)));
 
 typedef struct {
@@ -193,11 +173,6 @@ static inline void initTemplates(void)
   g_sp.mode.z   = modeAbs;
   g_sp.mode.yaw = modeVelocity;
 
-  g_srv_msg.header[0] = '!';
-  g_srv_msg.header[1] = 'S';
-  g_srv_msg.header[2] = 'R';
-  g_srv_msg.header[3] = 'V';
-
   g_sta_msg.header[0] = '!';
   g_sta_msg.header[1] = 'S';
   g_sta_msg.header[2] = 'T';
@@ -218,29 +193,6 @@ static inline void sendStop(void)
   setpoint_t sp;
   memset(&sp, 0, sizeof(sp));
   commanderSetSetpoint(&sp, TRACK_PRIORITY);
-}
-
-static inline bool forwardPendingServerPose(void)
-{
-  srv_app_pkt_t rx;
-  srv_app_pkt_t latest;
-  bool got = false;
-  while (appchannelReceiveDataPacket(&rx, sizeof(rx), 0) == sizeof(rx)) {
-    latest = rx;
-    got = true;
-  }
-  if (!got) {
-    return false;
-  }
-  g_srv_msg.frame_id = latest.frame_id;
-  g_srv_msg.detected = latest.detected;
-  g_srv_msg.reserved = latest.reserved;
-  g_srv_msg.srv_x    = latest.srv_x;
-  g_srv_msg.srv_y    = latest.srv_y;
-  g_srv_msg.checksum = crc32CalculateBuffer(&g_srv_msg, sizeof(g_srv_msg) - sizeof(g_srv_msg.checksum));
-  uart1SendDmaIfAvailable(sizeof(g_srv_msg), (uint8_t *)&g_srv_msg);
-  lSrvRxCnt++;
-  return true;
 }
 
 static inline int16_t readLogInt16(logVarId_t id)
@@ -274,13 +226,21 @@ enum { ST_IDLE = 0, ST_TAKEOFF, ST_TRACK, ST_LAND, ST_STOP };
 
 void appMain(void)
 {
-  DEBUG_PRINT("tracking: 9ea01cd single-task GAP8 UART1 + AppChannel bridge\n");
+  DEBUG_PRINT("tracking: 9ea01cd bare-min (no CPX, 20Hz !STA)\n");
 
   initTemplates();
 
+  /* Hold AI-deck GAP8/ESP32 in reset while initializing UART1 (PC10 idle-HIGH),
+   * then release reset — replaces aideck.c without starting the 5 CPX tasks.
+   * Only touches DECK_GPIO_IO4 (Flow deck v2 uses DECK_GPIO_IO3). */
+  pinMode(DECK_GPIO_IO4, OUTPUT);
+  digitalWrite(DECK_GPIO_IO4, LOW);
   if (!uart1Test()) {
     uart1Init(UART_GAP8_BAUDRATE);
   }
+  vTaskDelay(M2T(10));
+  digitalWrite(DECK_GPIO_IO4, HIGH);
+  pinMode(DECK_GPIO_IO4, INPUT_PULLUP);
 
   /* Drain any boot noise from UART1 RX queue */
   uint8_t dummy;
@@ -315,9 +275,9 @@ void appMain(void)
   float    zTgt = 0.0f;
   int      state = ST_IDLE;
   int      stopCount = 0;
-  uint8_t  staDiv = 0U;
 
   TickType_t wake = xTaskGetTickCount();
+  uint32_t nextStaTick = (uint32_t)wake + STA_PERIOD_TICKS;
 
   while (1) {
     vTaskDelayUntil(&wake, LOOP_TICKS);
@@ -434,8 +394,12 @@ void appMain(void)
     lState = (uint8_t)state;
     lZTgt  = zTgt;
 
-    /* 5. Single serialized UART1 DMA TX slot per 20 ms tick (!SRV prioritized, else 25 Hz !STA) */
-    if (!forwardPendingServerPose() && ((++staDiv & 1U) == 0U)) {
+    /* 5. Send 40 B !STA + CRC32 over UART1 DMA at exact 20 Hz (50 ms period) */
+    if ((int32_t)(now - nextStaTick) >= 0) {
+      nextStaTick += STA_PERIOD_TICKS;
+      if ((int32_t)(now - nextStaTick) >= (int32_t)STA_PERIOD_TICKS) {
+        nextStaTick = now + STA_PERIOD_TICKS;
+      }
       forwardStateToGap8(&staIds, now);
     }
   }

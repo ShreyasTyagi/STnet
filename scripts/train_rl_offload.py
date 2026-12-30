@@ -81,7 +81,7 @@ def _rollout_action_labels(
             done = False
             while not done:
                 t = env.t
-                prior7 = env.get_prior7()
+                prior6 = env.get_prior6()
                 q_t = agent.online_net(torch.as_tensor(s, dtype=torch.float32).unsqueeze(0))[0].numpy()
                 if not np.all(np.isfinite(q_t)):
                     raise RuntimeError(f"Non-finite Q-values on {rel_name} t={t}: {q_t}")
@@ -96,13 +96,12 @@ def _rollout_action_labels(
                         "frame_file": str(df_sl["frame_file"].iloc[t]),
                         "ts_s": float(data.ts_s[t]),
                         "delay_s": float(data.delay_samples_s[t]) if data.delay_samples_s is not None else 0.0,
-                        "prior0": float(prior7[0]),
-                        "prior1": float(prior7[1]),
-                        "prior2": float(prior7[2]),
-                        "prior3": float(prior7[3]),
-                        "prior4": float(prior7[4]),
-                        "prior5": float(prior7[5]),
-                        "prior6": float(prior7[6]),
+                        "prior0": float(prior6[0]),
+                        "prior1": float(prior6[1]),
+                        "prior2": float(prior6[2]),
+                        "prior3": float(prior6[3]),
+                        "prior4": float(prior6[4]),
+                        "prior5": float(prior6[5]),
                         "onb_x": float(data.gap8_x[t]),
                         "onb_y": float(data.gap8_y[t]),
                         "srv_x": float(data.srv_x[t]),
@@ -220,8 +219,8 @@ def _run_clean_pipeline(args: argparse.Namespace) -> None:
 
     train_env = OffloadEnv(train_clips, lam=args.lam, delay_s=None, seed=args.seed)
     state_dim = len(train_env.reset(0))
-    if state_dim != 9:
-        raise RuntimeError(f"Expected 9-dim state9, got {state_dim}")
+    if state_dim != 8:
+        raise RuntimeError(f"Expected 8-dim state8, got {state_dim}")
     print(
         f"\n[rl] Training Double DQN (state_dim={state_dim}, lam={args.lam}, episodes={args.episodes}, "
         f"gamma={args.gamma}, lr=5e-4, batch=128) on {len(train_clips)} train clips...",
@@ -235,7 +234,7 @@ def _run_clean_pipeline(args: argparse.Namespace) -> None:
         batch_size=128,
         seed=args.seed,
     )
-    ckpt_path = out_dir / f"dqn_state9_lam{args.lam:.2f}.pt"
+    ckpt_path = out_dir / f"dqn_state8_lam{args.lam:.2f}.pt"
     agent.save(str(ckpt_path))
     print(f"[rl] Saved checkpoint -> {ckpt_path}", flush=True)
 
@@ -251,7 +250,7 @@ def _run_clean_pipeline(args: argparse.Namespace) -> None:
             ("jump_0.05", lambda s: jump_threshold(s, 0.05)),
             ("jump_0.10", lambda s: jump_threshold(s, 0.10)),
             ("always_offload", always_offload),
-            ("dqn_state9", lambda s: agent.select_action(s, eval_mode=True)),
+            ("dqn_state8", lambda s: agent.select_action(s, eval_mode=True)),
         ]:
             r = evaluate_policy(env_eval, fn)
             res_map[name] = r
@@ -261,7 +260,7 @@ def _run_clean_pipeline(args: argparse.Namespace) -> None:
         for c in clips:
             ce = OffloadEnv([c], lam=args.lam, delay_s=None)
             per_clip[c.name] = evaluate_policy(ce, lambda s: agent.select_action(s, eval_mode=True))
-        res_map["per_clip_dqn_state9"] = per_clip
+        res_map["per_clip_dqn_state8"] = per_clip
         eval_results[split_label] = res_map
 
     # Generate greedy action labels for train, test20, and unseen_testset

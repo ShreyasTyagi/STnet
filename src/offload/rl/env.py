@@ -320,7 +320,6 @@ class OffloadEnv:
         self.t: int = 1
         self.pending: tuple[int, float] | None = None
         self.last_offload_ts: float = 0.0
-        self.last_rtt_s: float = 0.0
 
     def reset(self, clip_idx: int | None = None) -> np.ndarray:
         if clip_idx is None:
@@ -330,14 +329,10 @@ class OffloadEnv:
         self.kf.reset(self.clip.gap8_x[0], self.clip.gap8_y[0])
         self.pending = None
         self.last_offload_ts = float(self.clip.ts_s[0])
-        if self.clip.delay_samples_s is not None and len(self.clip.delay_samples_s) > 0:
-            self.last_rtt_s = min(float(self.clip.delay_samples_s[0]), 0.5)
-        else:
-            self.last_rtt_s = min(self.delay_s, 0.5)
         return self._get_state()
 
-    def get_prior7(self) -> np.ndarray:
-        """Return exact 7-dim prior matching UnifiedSTNet and stnet_runtime.h."""
+    def get_prior6(self) -> np.ndarray:
+        """Return exact 6-dim prior matching UnifiedSTNet and stnet_runtime.h (no last_rtt_s)."""
         c = self.clip
         t = self.t
         age_s = max(0.0, min(float(c.ts_s[t] - self.last_offload_ts), 2.0))
@@ -350,7 +345,6 @@ class OffloadEnv:
                 float(self.kf.x[1]),
                 age_s,
                 busy,
-                min(max(0.0, float(self.last_rtt_s)), 0.5),
             ],
             dtype=np.float32,
         )
@@ -359,13 +353,13 @@ class OffloadEnv:
         c = self.clip
         t = self.t
         gx, gy = float(c.gap8_x[t]), float(c.gap8_y[t])
-        prior7 = self.get_prior7()
-        dx = gx - float(prior7[0])
-        dy = gy - float(prior7[1])
-        innov_x = float(prior7[2]) - gx
-        innov_y = float(prior7[3]) - gy
+        prior6 = self.get_prior6()
+        dx = gx - float(prior6[0])
+        dy = gy - float(prior6[1])
+        innov_x = float(prior6[2]) - gx
+        innov_y = float(prior6[3]) - gy
         base = np.array(
-            [gx, gy, dx, dy, innov_x, innov_y, float(prior7[4]), float(prior7[5]), float(prior7[6])],
+            [gx, gy, dx, dy, innov_x, innov_y, float(prior6[4]), float(prior6[5])],
             dtype=np.float32,
         )
         if c.emb is not None:
@@ -381,7 +375,6 @@ class OffloadEnv:
         if self.pending is not None and float(c.ts_s[t]) >= self.pending[1]:
             src_t = self.pending[0]
             self.pending = None
-            self.last_rtt_s = min(max(0.0, float(c.ts_s[t] - c.ts_s[src_t])), 0.5)
             if c.srv_detected[src_t]:
                 self.kf.apply_delayed_server(src_t, float(c.srv_x[src_t]), float(c.srv_y[src_t]))
                 self.last_offload_ts = float(c.ts_s[t])

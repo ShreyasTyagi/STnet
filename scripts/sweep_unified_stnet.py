@@ -36,7 +36,7 @@ from offload.rl.env import Data, SimpleKF2D
 from scripts.train_stnet_backbone import apply_clothing_invariant_v2, load_idsia_pickle_clip
 
 
-PRIOR_COLS = ["prior0", "prior1", "prior2", "prior3", "prior4", "prior5", "prior6"]
+PRIOR_COLS = ["prior0", "prior1", "prior2", "prior3", "prior4", "prior5"]
 
 
 def _set_seed(seed: int) -> None:
@@ -270,7 +270,6 @@ def _rollout_closed_loop_kf2(
     kf.reset(float(gx[0]), float(gy[0]))
     pending: tuple[int, float] | None = None
     last_offload_ts = float(ts_s[0])
-    last_rtt_s = min(max(0.0, float(delay_s[0])), 0.5)
 
     errs: list[float] = []
     offs: list[int] = []
@@ -286,23 +285,22 @@ def _rollout_closed_loop_kf2(
             innov_y = float(kf.x[1]) - gy_t
             age_s = max(0.0, min(float(ts_s[t] - last_offload_ts), 2.0))
             busy = 1.0 if pending is not None else 0.0
-            state9 = np.array(
-                [gx_t, gy_t, dx, dy, innov_x, innov_y, age_s, busy, min(max(0.0, last_rtt_s), 0.5)],
+            state8 = np.array(
+                [gx_t, gy_t, dx, dy, innov_x, innov_y, age_s, busy],
                 dtype=np.float32,
             )
             if stnet is not None:
-                fused = np.concatenate([state9, vis[t]], axis=0) if vis is not None else state9
+                fused = np.concatenate([state8, vis[t]], axis=0) if vis is not None else state8
                 q = stnet.policy_head(torch.from_numpy(fused).unsqueeze(0))
             else:
                 assert dqn_net is not None
-                q = dqn_net(torch.from_numpy(state9).unsqueeze(0))
+                q = dqn_net(torch.from_numpy(state8).unsqueeze(0))
             action = int(torch.argmax(q, dim=-1).item())
 
             dt = max(1e-3, min(0.50, float(ts_s[t] - ts_s[t - 1])))
             if pending is not None and float(ts_s[t]) >= pending[1]:
                 src_t = pending[0]
                 pending = None
-                last_rtt_s = min(max(0.0, float(ts_s[t] - ts_s[src_t])), 0.5)
                 kf.apply_delayed_server(src_t, float(srv_x[src_t]), float(srv_y[src_t]))
                 last_offload_ts = float(ts_s[t])
             kf.step_onboard(t, dt, gx_t, gy_t)
@@ -429,9 +427,9 @@ def _train_step5(args: argparse.Namespace) -> None:
     fresh_backbone.load_state_dict(f_ck["model_state_dict"], strict=True)
     fresh_backbone.eval()
 
-    # Instantiate exact unmodified Step-1 UnifiedSTNet(gap_fusion)
+    # Instantiate exact Step-1 UnifiedSTNet(gap_fusion, prior_dim=6 -> state8)
     model = UnifiedSTNet(
-        arch="gap_fusion", config_name="160x32", head_mode="unorm", n_actions=2, prior_dim=7
+        arch="gap_fusion", config_name="160x32", head_mode="unorm", n_actions=2, prior_dim=6
     ).to(memory_format=torch.channels_last)
     model.backbone.load_state_dict(f_ck["model_state_dict"], strict=True)
     n_params = sum(p.numel() for p in model.parameters())
@@ -572,7 +570,7 @@ def _train_step5(args: argparse.Namespace) -> None:
     print(f"\n[save] Best STnet (ep={best_epoch}/{args.epochs}, {sel_name}={best_val_metric:.4f}) -> {out_model}", flush=True)
 
     # Load Step-4 RL policy for closed-loop comparison
-    dqn_ckpt_path = labels_dir / f"dqn_state9_lam{args.lam:.2f}.pt"
+    dqn_ckpt_path = labels_dir / f"dqn_state8_lam{args.lam:.2f}.pt"
     p_ck = torch.load(dqn_ckpt_path, map_location="cpu", weights_only=False)
     dqn_net = QNetwork(int(p_ck["state_dim"]), int(p_ck["n_actions"]))
     dqn_net.load_state_dict(p_ck["state_dict"])
@@ -619,7 +617,7 @@ def _train_step5(args: argparse.Namespace) -> None:
         "best_val_metrics": best_val_metrics,
         "final_epoch_val_metrics": final_epoch_val,
         "step2_backbone_fresh_pose": step2_pose,
-        "step4_dqn_state9_closed_loop_kf2": step4_closed_loop,
+        "step4_dqn_state8_closed_loop_kf2": step4_closed_loop,
         "step5_stnet_pose_and_action": step5_pose_action,
         "step5_stnet_closed_loop_kf2": step5_closed_loop,
         "history": history,

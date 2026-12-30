@@ -4,8 +4,8 @@
  * Fixes edge-triggered GPIO_NINA_RTT deadlock:
  *   1. IRQ-safe pin level check right before waiting on CPX_SPI_EVENT_NINA_RTT.
  *   2. IRQ-safe clear + re-init of nina_rtt_task in Step 8.
- * Keeps CPX_SPI_BIDIRECTIONAL undefined (30 MHz unidirectional GAP8->ESP32,
- * matching verified capture_session.py).
+ * Runs at 7.2 MHz bidirectional (GAP8<=>ESP32) when CPX_SPI_BIDIRECTIONAL is
+ * defined in config.h, or 30 MHz unidirectional (GAP8->ESP32) otherwise.
  */
 
 #include "cpx/cpx_spi.h"
@@ -275,6 +275,9 @@ CO_FN_BEGIN(cpx_spi_task, cpx_spi_t *, cpx_spi)
     
     while (true) {
         // 1) Wait until someone wants to transmit data
+        if (nina_rtt_get(cpx_spi)) {
+            co_event_group_set(&cpx_spi->events, CPX_SPI_EVENT_NINA_RTT);
+        }
         events = CPX_SPI_EVENT_NINA_RTT | CPX_SPI_EVENT_SEND;
         CO_WAIT_GROUP_ANY(&cpx_spi->events, &events);
 
